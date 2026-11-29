@@ -1,0 +1,60 @@
+# Weights & Checkpoints
+checkpoints/
+checkpoints_*/
+*.pt
+*.pth
+*.ckpt
+*.bin
+*.safetensors
+*.onnx
+*.tmp
+
+# Datasets, Caches & Generated Logs/Artifacts
+data/
+datasets/
+hf_cache/
+wandb/
+*.jsonl
+*.parquet
+*.arrow
+*.csv
+*.log
+*.png
+*.jpg
+samples_with_chunks.md
+
+# Secrets & Credentials (never commit)
+.env
+.env.*
+*.key
+*.pem
+*secret*
+*token*
+_netrc
+.netrc
+
+# Python & Notebook Artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+.ipynb_checkpoints/
+.venv/
+venv/
+.pytest_cache/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Local A/B experiment & challenge scratch files (keep repo core clean)
+exp_*.py
+!exp_hparam_opt.py
+bench_*.py
+wp_*.py
+opt_v2_*.py
+arch_*.py
+*_challenge*.md
+plot_training.py
+01_hnet_gdn2_prealign.ipynb
