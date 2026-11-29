@@ -474,19 +474,21 @@ class DepthAttnRes(nn.Module):
             h_cur = self.q_norm(h_src).float()
             q_dyn = F.linear(F.linear(h_cur, self.q_down.weight.float()), self.q_up.weight.float())
             q_tot = self.query.float().view(1, 1, H, Hd) + q_dyn.view(B, L, H, Hd)
-            scores = (q_tot.unsqueeze(0) * keys).sum(dim=-1) * beta.view(1, 1, 1, H)
+            scores = torch.einsum("blhd,mblhd->mblh", q_tot, keys) * beta.view(1, 1, 1, H)
 
             if self.n_registers > 0:
                 rk = F.normalize(self.reg_keys.float(), p=2, dim=-1, eps=1e-6)
-                rv = self.reg_vals.float().view(self.n_registers, 1, 1, H, Hd).expand(-1, B, L, -1, -1)
                 r_scores = torch.einsum("blhd,rhd->rblh", q_tot, rk) * beta.view(1, 1, 1, H)
                 scores = torch.cat([scores, r_scores], dim=0)
-                vals = torch.cat([vals, rv], dim=0)
 
             if self.softcap_val > 0.0:
                 scores = softcap(scores, self.softcap_val)
             weights = F.softmax(scores, dim=0)
-            out = (weights.unsqueeze(-1) * vals).sum(dim=0).reshape(B, L, D)
+            m_hist = hist.size(0)
+            out = torch.einsum("mblh,mblhd->blhd", weights[:m_hist], vals)
+            if self.n_registers > 0:
+                out = out + torch.einsum("rblh,rhd->blhd", weights[m_hist:], self.reg_vals.float())
+            out = out.reshape(B, L, D)
 
         out = out.to(orig_dtype)
         if valid is not None:
@@ -829,9 +831,13 @@ class SIGRegLoss(nn.Module):
     def __init__(self, num_slices: int = 256, num_knots: int = 17, t_max: float = 3.0):
         super().__init__()
         self.num_slices = num_slices
-        t = torch.linspace(-t_max, t_max, num_knots)
-        weights = torch.exp(-0.5 * t.pow(2))
-        weights = weights / weights.sum()
+        t_full = torch.linspace(-t_max, t_max, num_knots)
+        w_full = torch.exp(-0.5 * t_full.pow(2))
+        w_full = w_full / w_full.sum()
+        # Even symmetry: err(0) == 0, err(-t) == err(+t) -> keep only positive knots with 2*w (meta-device safe!)
+        pos_start = (num_knots + 1) // 2
+        t = t_full[pos_start:]
+        weights = 2.0 * w_full[pos_start:]
         phi_target = torch.exp(-0.5 * t.pow(2))
         self.register_buffer("t", t)
         self.register_buffer("weights", weights)
@@ -879,41 +885,41 @@ def pack_selected_chunks(
     z: torch.Tensor,
     b: torch.Tensor,
     valid: torch.Tensor,
-) -> Tuple[torch.Tensor, torch.Tensor, List[torch.Tensor], torch.Tensor]:
-    """Pack only selected valid tokens into a dense (B, M_max, D) tensor + inner valid mask."""
+) -> Tuple[torch.Tensor, torch.Tensor, Tuple[torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor]:
+    """Vectorized pack of selected valid tokens into dense (B, M_max, D) + inner valid mask."""
+    B, L, D = z.shape
     selected = (b > 0.5) & valid
-    indices = []
-    for row in selected:
-        idx = torch.nonzero(row, as_tuple=False).squeeze(-1)
-        if idx.numel() == 0:
-            idx = torch.zeros(1, device=z.device, dtype=torch.long)
-        indices.append(idx)
-    max_m = max(idx.numel() for idx in indices)
-    packed = torch.stack([
-        F.pad(row.index_select(0, idx), (0, 0, 0, max_m - idx.numel()))
-        for row, idx in zip(z, indices)
-    ])
-    packed_b = torch.stack([
-        F.pad(row.index_select(0, idx), (0, max_m - idx.numel()))
-        for row, idx in zip(b, indices)
-    ])
-    counts = torch.tensor([idx.numel() for idx in indices], device=z.device)
+    empty_rows = ~selected.any(dim=1)
+    if empty_rows.any():
+        selected = selected.clone()
+        selected[empty_rows, 0] = True
+
+    counts = selected.sum(dim=1)  # [B]
+    max_m = int(counts.max().item())
+    pos_rank = selected.long().cumsum(dim=1) - 1
+    row_idx, col_idx = selected.nonzero(as_tuple=True)
+    dst_col = pos_rank[row_idx, col_idx]
+
+    pad_indices = torch.zeros((B, max_m), device=z.device, dtype=torch.long)
+    pad_indices[row_idx, dst_col] = col_idx
+
     inner_valid = torch.arange(max_m, device=z.device)[None, :] < counts[:, None]
-    return packed, packed_b, indices, inner_valid
+    packed = z.gather(1, pad_indices.unsqueeze(-1).expand(-1, -1, D)) * inner_valid.unsqueeze(-1).to(z.dtype)
+    packed_b = b.gather(1, pad_indices) * inner_valid.to(b.dtype)
+    return packed, packed_b, (pad_indices, counts, inner_valid), inner_valid
 
 
 def scatter_chunks_back(
     decoded: torch.Tensor,
-    indices: List[torch.Tensor],
+    indices: Tuple[torch.Tensor, torch.Tensor, torch.Tensor],
     outer_len: int,
 ) -> torch.Tensor:
+    pad_indices, _, inner_valid = indices
     B, _, D = decoded.shape
-    rows = []
-    for row, idx in zip(decoded, indices):
-        buf = decoded.new_zeros((outer_len, D))
-        buf.index_copy_(0, idx, row[: idx.numel()])
-        rows.append(buf)
-    return torch.stack(rows, dim=0)
+    buf = decoded.new_zeros((B, outer_len, D))
+    src = decoded * inner_valid.unsqueeze(-1).to(decoded.dtype)
+    buf.scatter_add_(1, pad_indices.unsqueeze(-1).expand(-1, -1, D), src)
+    return buf
 
 
 # ---------------------------------------------------------------------------
@@ -1417,11 +1423,10 @@ class HNetStage(nn.Module):
 
         if byte_pos is None:
             byte_pos = torch.arange(h.size(1), device=h.device, dtype=torch.long).unsqueeze(0).expand(h.size(0), -1)
-        max_m = packed.size(1)
-        inner_pos = torch.stack([
-            F.pad(row.index_select(0, idx), (0, max_m - idx.numel()), value=int(row.index_select(0, idx)[-1].item()))
-            for row, idx in zip(byte_pos, indices)
-        ])
+        pad_indices, counts, _ = indices
+        last_valid_idx = pad_indices.gather(1, (counts - 1).clamp(min=0).unsqueeze(1))
+        safe_idx = torch.where(inner_valid, pad_indices, last_valid_idx)
+        inner_pos = byte_pos.gather(1, safe_idx)
 
         # 4. Bottleneck regularization strictly on selected valid chunks
         z_chunks = (packed * packed_b.unsqueeze(-1))[inner_valid]
@@ -2237,7 +2242,8 @@ def inspect_hierarchical_chunks(
             z_inner_all = stage.bottleneck_norm(stage.bottleneck_lift(stage.up_proj(h)))
             packed, _, indices, inner_valid = pack_selected_chunks(z_inner_all, b, cur_valid)
 
-            sel_local = indices[0]
+            pad_indices, counts, _ = indices
+            sel_local = pad_indices[0, : int(counts[0].item())]
             sel_orig = cur_pos.index_select(0, sel_local)
             orig_list = sel_orig.detach().cpu().tolist()
             parent_len = int(cur_valid[0].sum().item())
