@@ -28,7 +28,7 @@ Pure-PyTorch **N-level hierarchical UTF-8 byte-level language model** (tokenizer
 > During the WSD cosine decay phase (steps 3,750–5,000), held-out eval dropped from `1.9904` (step 3,500) to **`1.8867`** (step 5,000, `-0.1747` vs Stage 1 L1).
 
 ### Multilingual Generation Samples + L1 Chunk Boundaries (`2L_110M` `best.pt` @ step 5,000, `temp=0.8`, tokenizer-free)
-> `|` marks dynamic L1 chunk boundaries chosen by the router (target `r = 0.25`).
+> `|` marks dynamic L1 chunk boundaries chosen by the router (target `r = 0.25`). `2L_110M` has one routing stage (`L1 → Center`); 3-level (`3L_150M_384`) and deeper models automatically print separate `L1` / `L2` / `L3` boundary lines via `inspect_hierarchical_chunks()`.
 
 - **Korean (`27 chunks / 105 B = 0.257`)**
   - Text: `대한민국의 수도는 마쓰다이라 있는 방송에서 제6:20이 있다.  왕카  같이 보기 L`
@@ -84,6 +84,18 @@ Open `notebooks/02_hnet_hierarchical_train.ipynb` on Colab (T4 / L4 / A100), set
 ### 4. WSM / Model Soup Averaging
 ```bash
 python scripts/merge_checkpoints.py --inputs ckpt_a.pt ckpt_b.pt --output merged_soup.pt
+```
+
+### 5. Inspect N-Level Chunk Boundaries (`L1` / `L2` / `L3+`)
+```python
+from hnets import HierarchicalHNetLM, PRESETS, inspect_hierarchical_chunks
+
+model = HierarchicalHNetLM(PRESETS["3L_150M_384"])  # or 2L_110M / 4L
+res = inspect_hierarchical_chunks(model, "대한민국의 수도 서울은 한강을 중심으로 발전했다.")
+print(res["formatted"])
+# L1 (r=0.25, ...): ...|...|...
+# L2 (r=0.09, ...): ...|...
+# L3 (r=0.04, ...): ...|...  (for 4L+)
 ```
 
 ---
