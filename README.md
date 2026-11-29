@@ -18,6 +18,28 @@ Pure-PyTorch **N-level hierarchical UTF-8 byte-level language model** (tokenizer
 
 ---
 
+## Current Training Status (2026-11-29, Local RTX 2060 6GB)
+
+| Stage | Model | Steps | Data Seen | Best Held-out Eval (`mean`) | Peak VRAM | Status |
+| :--- | :--- | :---: | :---: | :---: | :---: | :--- |
+| Stage 1 (L1 Pre-align) | `L1_prealign_384` (17.46M) | 6,000 / 6,000 | 49.2 MB (`ko/en/ja` Wiki) | `2.0614` (`ko 1.49 / en 2.23 / ja 1.27 / code 3.26`) | 2.02 GB | Completed |
+| Stage 2 (Progressive 2L) | `2L_110M` (115.17M) | 2,425 / 5,000 | +19.9 MB (unseen Wiki) | **`1.9646`** (@ step 2,250, WSD plateau) | 5.48 GB | Running |
+
+### Live Multilingual Generation Samples + L1 Chunk Boundaries (`2L_110M` @ step 2,250, `temp=0.8`, tokenizer-free)
+> `|` marks dynamic L1 chunk boundaries chosen by the router (target `r = 0.25`). Trailing `` on JA is simply the 56-byte generation length cutoff.
+
+- **Korean (`23 chunks / 82 B = 0.28`)**
+  - Text: `대한민국의 수도는 단싱 보직 가수가 검찰적으로 영쓰한 부무`
+  - Chunks: `대|한|민|국|의 |수|도|는 |단|싱 |보|직 |가|수|가 |검찰|적|으로 |영|쓰|한 |부|무`
+- **English (`16 chunks / 80 B = 0.20`)**
+  - Text: `Artificial intelligence and Local Addieral Southern Endristment Scient Min-comme`
+  - Chunks: `Ar|ti|ficial in|telligence an|d Local |Addieral |Sou|thern |En|dris|tmen|t |Scien|t |Min|-comme`
+- **Japanese (`20 chunks / 78 B = 0.26`)**
+  - Text: `日本語の文章は多い。なお、ノープマの弟は京阪に戦い`
+  - Chunks: `日本語|の|文章|は|多|い|。|な|お、|ノ|ー|プ|マ|の|弟|は|京阪|に|戦|い`
+
+---
+
 ## Repository Structure
 
 | File | Purpose |
