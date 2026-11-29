@@ -843,6 +843,32 @@ class SIGRegLoss(nn.Module):
         self.register_buffer("weights", weights)
         self.register_buffer("phi_target", phi_target)
 
+    def _load_from_state_dict(
+        self,
+        state_dict,
+        prefix,
+        local_metadata,
+        strict,
+        missing_keys,
+        unexpected_keys,
+        error_msgs,
+    ):
+        # Backward compatibility: convert legacy full-grid (e.g. 17-knot) buffers into positive-half (8-knot)
+        tk, wk, pk = prefix + "t", prefix + "weights", prefix + "phi_target"
+        if tk in state_dict and state_dict[tk].shape != self.t.shape:
+            t_old = state_dict[tk]
+            n_old = t_old.numel()
+            pos_start = (n_old + 1) // 2
+            if n_old - pos_start == self.t.numel():
+                state_dict[tk] = t_old[pos_start:].to(dtype=self.t.dtype)
+                if wk in state_dict and state_dict[wk].numel() == n_old:
+                    state_dict[wk] = (2.0 * state_dict[wk][pos_start:]).to(dtype=self.weights.dtype)
+                if pk in state_dict and state_dict[pk].numel() == n_old:
+                    state_dict[pk] = state_dict[pk][pos_start:].to(dtype=self.phi_target.dtype)
+        super()._load_from_state_dict(
+            state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+        )
+
     def forward(self, z: torch.Tensor) -> torch.Tensor:
         if z.size(0) < 4:
             return z.new_zeros(())
