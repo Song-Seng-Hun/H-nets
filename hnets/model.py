@@ -2268,23 +2268,26 @@ def inspect_hierarchical_chunks(
 
     combined = _render(lambda idx: "|" * depth_at_pos[idx] if depth_at_pos[idx] > 0 else "")
     levels = []
+    lines = []
     for lvl, parent_len, pos_set in per_level_sets:
         # Exclude BOS (pos 0) when counting text chunks, keep at least 1 if non-empty
         text_marks = sum(1 for p in pos_set if p >= 1)
         chunks_cnt = max(1, text_marks) if raw_bytes else 0
-        lvl_text = _render(lambda idx, ps=pos_set, lv=lvl: ("|" * lv) if idx in ps else "")
+        lvl_text = _render(lambda idx, ps=pos_set: "|" if idx in ps else "")
+        r_bytes = chunks_cnt / n_bytes
         levels.append({
             "level": lvl,
             "chunks": chunks_cnt,
             "bytes": len(raw_bytes),
             "ratio_vs_parent": len(pos_set) / max(1, parent_len),
-            "ratio_vs_bytes": chunks_cnt / n_bytes,
+            "ratio_vs_bytes": r_bytes,
             "text": lvl_text,
         })
+        lines.append(f"L{lvl} (r={r_bytes:.2f}, {chunks_cnt}/{len(raw_bytes)}B): {lvl_text}")
 
     if was_training:
         model.train()
-    return {"combined": combined, "levels": levels}
+    return {"formatted": "\n".join(lines), "combined": combined, "levels": levels}
 
 
 if __name__ == "__main__":

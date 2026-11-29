@@ -196,8 +196,12 @@ def evaluate_multilingual(
 
 @torch.no_grad()
 def preview_l1_chunks(model: HierarchicalHNetLM, text: str, device: torch.device, amp_dtype: torch.dtype) -> str:
-    """Visualize dynamic chunk boundaries across all H-Net levels ('|' L1, '||' L2, '|||' L3)."""
-    return str(inspect_hierarchical_chunks(model, text, device=device, amp_dtype=amp_dtype)["combined"])
+    """Visualize dynamic chunk boundaries per level (single line for L1-only, separate L1/L2/L3 lines for multi-level)."""
+    res = inspect_hierarchical_chunks(model, text, device=device, amp_dtype=amp_dtype)
+    levels = res["levels"]
+    if len(levels) <= 1:
+        return str(levels[0]["text"]) if levels else text
+    return "\n  " + "\n  ".join(str(res["formatted"]).splitlines())
 
 
 def save_checkpoint_atomic(path: Path, payload: dict) -> None:
