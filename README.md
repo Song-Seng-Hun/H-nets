@@ -42,13 +42,21 @@ Pure-PyTorch **N-level hierarchical UTF-8 byte-level language model** (tokenizer
 
 ## Repository Structure
 
-| File | Purpose |
-| :--- | :--- |
-| `hnet_hierarchical.py` | Recursive N-level model builder, `PRESETS`, `WP v7`, progressive checkpoint expansion, and built-in self-tests (`--test`) |
-| `02_hnet_hierarchical_train.ipynb` | All-in-one Colab / local progressive training notebook (hash-split streaming, WSD/SLW, FP16 `GradScaler`, W&B + chunk logging, WSM Soup) |
-| `train_local_l1.py` | Local 6GB GPU Level-1 pre-alignment (`L1_prealign_384`, 17.46M) on 1:1:1 `ko/en/ja` Wikipedia streaming |
-| `train_local_l2.py` | Local 6GB GPU progressive growing (`2L_110M`, 115.17M) transferring trained L1 outer weights + WP v7 center init |
-| `merge_checkpoints.py` | WSM / Model Soup checkpoint weight averaging utility |
+```text
+H-nets/
+├── README.md
+├── .gitignore
+├── hnets/
+│   ├── __init__.py
+│   ├── model.py              # Recursive N-level H-Net x Stable GDN-2 + WP v7 + --test suite
+│   └── optim.py              # NorMuon + Momentum Warmup + Cautious WD + WSD schedule
+├── scripts/
+│   ├── train_l1.py           # Local 6GB GPU Level-1 pre-alignment (L1_prealign_384, 17.46M)
+│   ├── train_l2.py           # Local 6GB GPU progressive growing (2L_110M, 115.17M)
+│   └── merge_checkpoints.py  # WSM / Model Soup checkpoint weight averaging utility
+└── notebooks/
+    └── 02_hnet_hierarchical_train.ipynb  # All-in-one Colab / local progressive training notebook
+```
 
 ---
 
@@ -56,24 +64,24 @@ Pure-PyTorch **N-level hierarchical UTF-8 byte-level language model** (tokenizer
 
 ### 1. Run Built-In Verification Suite
 ```bash
-python hnet_hierarchical.py --test
+python hnets/model.py --test
 ```
 
 ### 2. Local Progressive Training (6GB GPU)
 ```bash
 # Stage 1: Level-1 pre-alignment (17.46M, ~2.0 GB VRAM)
-python -u train_local_l1.py --steps 6000 --warmup 200
+python -u scripts/train_l1.py --steps 6000 --warmup 200
 
 # Stage 2: Progressive expansion to 2L_110M (115.17M, ~4.7 GB VRAM)
-python -u train_local_l2.py --steps 5000 --warmup 200 --skip-articles 10000
+python -u scripts/train_l2.py --steps 5000 --warmup 200 --skip-articles 10000
 ```
 
 ### 3. Colab / Full 2L→3L Training
-Open `02_hnet_hierarchical_train.ipynb` on Colab (T4 / L4 / A100), set `PRESET = "2L_110M"` (or `"3L_150M_384"` with `INIT_FROM_CKPT`), `DATA_SOURCE = "wiki_ko_en_ja"`, and run all cells.
+Open `notebooks/02_hnet_hierarchical_train.ipynb` on Colab (T4 / L4 / A100), set `PRESET = "2L_110M"` (or `"3L_150M_384"` with `INIT_FROM_CKPT`), `DATA_SOURCE = "wiki_ko_en_ja"`, and run all cells.
 
 ### 4. WSM / Model Soup Averaging
 ```bash
-python merge_checkpoints.py --inputs ckpt_a.pt ckpt_b.pt --output merged_soup.pt
+python scripts/merge_checkpoints.py --inputs ckpt_a.pt ckpt_b.pt --output merged_soup.pt
 ```
 
 ---

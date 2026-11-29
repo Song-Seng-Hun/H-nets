@@ -31,23 +31,27 @@ from typing import Dict
 
 import torch
 
-sys.path.insert(0, r"E:\dev\ml_proj")
-from hnet_hierarchical import (
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+from hnets.model import (
     HierarchicalHNetLM,
     PRESETS,
     apply_weight_programming,
 )
-from train_local_l1 import (
+from hnets.optim import (
     NorMuonAdamW,
+    mom_warmup_val,
+    wsd_lr_mult,
+)
+from scripts.train_l1 import (
     ResilientWikiByteStream,
     decode_utf8,
     encode_utf8,
     evaluate_multilingual,
-    mom_warmup_val,
     preview_l1_chunks,
     save_checkpoint_atomic,
     set_seed,
-    wsd_lr_mult,
 )
 
 

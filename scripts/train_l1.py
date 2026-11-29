@@ -34,12 +34,19 @@ from typing import Dict, Iterator, List, Tuple
 
 import torch
 
-sys.path.insert(0, r"E:\dev\ml_proj")
-from exp_hparam_opt import zeropower_via_newtonschulz5
-from hnet_hierarchical import (
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+from hnets.model import (
     HierarchicalHNetLM,
+    _run_gdn_stack,
     apply_weight_programming,
     make_config,
+)
+from hnets.optim import (
+    NorMuonAdamW,
+    mom_warmup_val,
+    wsd_lr_mult,
 )
 
 
@@ -57,93 +64,6 @@ def encode_utf8(text: str, bos_id: int = 256) -> List[int]:
 def decode_utf8(ids: List[int]) -> str:
     raw = bytes([i for i in ids if 0 <= i <= 255])
     return raw.decode("utf-8", errors="replace")
-
-
-class NorMuonAdamW(torch.optim.Optimizer):
-    """Verified Opt v2: NorMuon (row EMA norm) + Cautious WD + AdamW (momentum set via schedule)."""
-
-    def __init__(
-        self,
-        param_groups,
-        lr: float = 6e-4,
-        muon_lr: float = 0.025,
-        weight_decay: float = 0.05,
-        use_normuon: bool = True,
-        use_cautious_wd: bool = True,
-    ):
-        defaults = dict(
-            lr=lr,
-            muon_lr=muon_lr,
-            weight_decay=weight_decay,
-            momentum=0.95,
-            row_beta=0.95,
-            betas=(0.9, 0.95),
-            eps=1e-8,
-        )
-        super().__init__(param_groups, defaults)
-        self.use_normuon = use_normuon
-        self.use_cautious_wd = use_cautious_wd
-
-    @torch.no_grad()
-    def step(self, closure=None):
-        loss = closure() if closure is not None else None
-        for group in self.param_groups:
-            use_muon = group.get("use_muon", False)
-            wd = group["weight_decay"]
-            for p in group["params"]:
-                if p.grad is None:
-                    continue
-                g = p.grad
-                state = self.state[p]
-                if use_muon:
-                    lr = group["muon_lr"]
-                    mom = group["momentum"]
-                    if "buf" not in state:
-                        state["buf"] = torch.zeros_like(p)
-                        if self.use_normuon:
-                            state["row_v"] = torch.ones((p.size(0), 1), device=p.device, dtype=torch.float32)
-                            state["n_steps"] = 0
-                    buf = state["buf"]
-                    buf.mul_(mom).add_(g)
-                    u = zeropower_via_newtonschulz5(g + mom * buf)
-                    if self.use_normuon:
-                        state["n_steps"] += 1
-                        rb = group["row_beta"]
-                        row_e = u.float().pow(2).mean(dim=-1, keepdim=True)
-                        if state["n_steps"] == 1:
-                            state["row_v"].copy_(row_e.clamp_min(1e-8))
-                        else:
-                            state["row_v"].mul_(rb).add_(row_e, alpha=1.0 - rb)
-                        rv = state["row_v"].clamp_min(1e-8)
-                        row_scale = (rv.mean().sqrt() / rv.sqrt()).clamp(0.5, 2.0).to(u.dtype)
-                        u = u * row_scale
-                    scale = max(1.0, p.size(0) / p.size(1)) ** 0.5
-                    if wd > 0.0:
-                        if self.use_cautious_wd:
-                            p.addcmul_(p, (u * p >= 0).to(p.dtype), value=-lr * wd)
-                        else:
-                            p.mul_(1.0 - lr * wd)
-                    p.add_(u, alpha=-lr * scale)
-                else:
-                    lr = group["lr"]
-                    if "step" not in state:
-                        state["step"] = 0
-                        state["m"] = torch.zeros_like(p)
-                        state["v"] = torch.zeros_like(p)
-                    state["step"] += 1
-                    b1, b2 = group["betas"]
-                    state["m"].mul_(b1).add_(g, alpha=1.0 - b1)
-                    state["v"].mul_(b2).addcmul_(g, g, value=1.0 - b2)
-                    m_hat = state["m"] / (1.0 - b1 ** state["step"])
-                    v_hat = state["v"] / (1.0 - b2 ** state["step"])
-                    u = m_hat / v_hat.sqrt().add_(group["eps"])
-                    if wd > 0.0 and p.ndim >= 2:
-                        if self.use_cautious_wd:
-                            p.addcmul_(p, (u * p >= 0).to(p.dtype), value=-lr * wd)
-                        else:
-                            p.mul_(1.0 - lr * wd)
-                    p.add_(u, alpha=-lr)
-        return loss
 
 
 def build_optimizer(model: HierarchicalHNetLM, lr: float, muon_lr: float, wd: float) -> NorMuonAdamW:
@@ -164,21 +84,6 @@ def build_optimizer(model: HierarchicalHNetLM, lr: float, muon_lr: float, wd: fl
     ]
     print(f"Optimizer=NorMuonAdamW | Muon 2D={len(muon_params)} / AdamW={len(adam_params)}")
     return NorMuonAdamW(groups, lr=lr, muon_lr=muon_lr, weight_decay=wd, use_normuon=True, use_cautious_wd=True)
-
-
-def wsd_lr_mult(step: int, total_steps: int, warmup: int, decay_frac: float = 0.25) -> float:
-    """1-based step WSD schedule: linear warmup -> 1.0 plateau -> cosine decay to 0.05."""
-    if step <= warmup:
-        return step / max(1, warmup)
-    decay_start = max(warmup + 1, int(round(total_steps * (1.0 - decay_frac))))
-    if step <= decay_start:
-        return 1.0
-    prog = (step - decay_start) / max(1, total_steps - decay_start)
-    return 0.05 + 0.95 * 0.5 * (1.0 + math.cos(math.pi * prog))
-
-
-def mom_warmup_val(step: int, warmup: int) -> float:
-    return 0.85 + 0.10 * min(1.0, (step - 1) / max(1, warmup - 1))
 
 
 class ResilientWikiByteStream:
@@ -298,7 +203,6 @@ def preview_l1_chunks(model: HierarchicalHNetLM, text: str, device: torch.device
         x = model.embed(ids)
         stage = model.body
         # Run L1 encoder + router to inspect actual boundaries
-        from hnet_hierarchical import _run_gdn_stack
         h = _run_gdn_stack(x, stage.encoder, stage.enc_attnres, valid=valid)
         h = stage.enc_norm(h) * valid.unsqueeze(-1).to(h.dtype)
         _, b = stage.router(h, valid=valid, observed_ids=ids)
