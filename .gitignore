@@ -58,3 +58,4 @@ arch_*.py
 *_challenge*.md
 plot_training.py
 01_hnet_gdn2_prealign.ipynb
+IDEA_BACKLOG.md

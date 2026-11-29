@@ -49,7 +49,6 @@ Pure-PyTorch **N-level hierarchical UTF-8 byte-level language model** (tokenizer
 | `train_local_l1.py` | Local 6GB GPU Level-1 pre-alignment (`L1_prealign_384`, 17.46M) on 1:1:1 `ko/en/ja` Wikipedia streaming |
 | `train_local_l2.py` | Local 6GB GPU progressive growing (`2L_110M`, 115.17M) transferring trained L1 outer weights + WP v7 center init |
 | `merge_checkpoints.py` | WSM / Model Soup checkpoint weight averaging utility |
-| `IDEA_BACKLOG.md` | Next-round architecture, optimization, and inference cache roadmap |
 
 ---
 
