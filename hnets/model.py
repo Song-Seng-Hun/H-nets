@@ -1518,6 +1518,278 @@ class HNetStage(nn.Module):
         return h_dec, metrics
 
 
+@dataclass(frozen=True)
+class StreamingState:
+    """Caller-owned per-row state; None/reset_mask begins a new document.
+
+    Treat nested tensors/dicts as immutable. State keeps its autograd graph until
+    the caller detaches it for TBPTT; do not reuse it after replacing weights.
+    """
+    rows: Tuple[Optional[dict], ...]
+
+
+def _stream_conv(conv: nn.Conv1d, x: torch.Tensor, tail: Optional[torch.Tensor]):
+    n = conv.kernel_size[0] - 1
+    if tail is None:
+        tail = x.new_zeros(x.size(0), n, x.size(-1))
+    history = torch.cat([tail, x], dim=1)
+    out = F.conv1d(history.transpose(1, 2), conv.weight, conv.bias, groups=conv.groups).transpose(1, 2)
+    return F.silu(out), history[:, -n:] if n else history[:, :0]
+
+
+def _stream_gdn(m: PurePyTorchGDN2, x: torch.Tensor, state: Optional[dict], v0=None):
+    s = state or {}
+    B, _, D = x.shape
+    H, K = m.n_heads, m.head_dim
+    q, k, v = m.qkv_proj(x).chunk(3, dim=-1)
+    q, qt = _stream_conv(m.conv_q, q, s.get('q_tail'))
+    k, kt = _stream_conv(m.conv_k, k, s.get('k_tail'))
+    v, vt = _stream_conv(m.conv_v, v, s.get('v_tail'))
+    d, e, w = m.decay_gate(x), m.erase_gate(x), m.write_gate(x)
+    with torch.amp.autocast(device_type=x.device.type, enabled=False):
+        vr = v.float().view(B, 1, H, K)
+        vf = vr
+        if m.use_vres and v0 is not None:
+            lam = torch.sigmoid(m.vres_logit.float()).view(1, 1, H, 1)
+            vf = (1 - lam) * vr + lam * v0
+        qf = F.normalize(q.float().view(B, H, K), p=2, dim=-1, eps=1e-6) * K ** -.5
+        k0 = F.normalize(k.float().view(B, H, K), p=2, dim=-1, eps=1e-6)
+        kf = k0
+        if m.k_shift_mode != 'none':
+            previous = s.get('prev_key', torch.zeros_like(k0))
+            half = H // 2
+            if m.k_shift_mode == 'high_half':
+                kf = torch.cat([k0[:, :half], previous[:, half:]], dim=1)
+            elif m.k_shift_mode == 'low_half':
+                kf = torch.cat([previous[:, :half], k0[:, half:]], dim=1)
+        alpha = F.logsigmoid(d.float()).clamp(min=-.9).exp().view(B, H, K)
+        erase = torch.sigmoid(e.float()).view(B, H, K)
+        write = torch.sigmoid(w.float()).view(B, H, K)
+        if m.erasure_mode == 'symmetric':
+            kf = erase.clamp(min=1e-8).sqrt() * kf
+            ef = kf
+        else:
+            ef = erase * kf
+        old = s.get('S', x.new_zeros(B, H, K, K, dtype=torch.float32))
+        decayed = alpha.unsqueeze(-1) * old
+        residual = write * vf[:, 0] - torch.matmul(ef.unsqueeze(-2), decayed).squeeze(-2)
+        new = decayed + kf.unsqueeze(-1) * residual.unsqueeze(-2)
+        out = torch.matmul(qf.unsqueeze(-2), new).squeeze(-2)
+    out = m.out_norm(out.to(x.dtype)).reshape(B, 1, D)
+    out = m.out_proj(out * F.silu(m.out_gate(x)))
+    return out, vr, {'S': new, 'q_tail': qt, 'k_tail': kt, 'v_tail': vt, 'prev_key': k0}
+
+
+def _stream_lattice(m: HorizontalLatticeStream, x: torch.Tensor, raw, dt_norm):
+    with torch.amp.autocast(device_type=x.device.type, enabled=False):
+        xn = m.in_norm(x).float()
+        u = F.silu(m.u_proj(xn))
+        log_a = F.logsigmoid(m.a_proj(xn)).clamp(min=-3.)
+        if dt_norm is not None:
+            gamma = m.dt_gamma.float().clamp(0., 1.5).view(1, 1, -1)
+            log_a = (log_a * dt_norm.unsqueeze(-1).pow(gamma)).clamp(min=-3.)
+        a = log_a.exp().clamp(min=.05, max=.995)
+        previous = torch.zeros_like(u) if raw is None else raw
+        raw = a * previous + (1 - a) * u
+        return m.r_norm(raw), raw
+
+
+def _stream_attention(m: CausalAttnBlock, xn: torch.Tensor, state: Optional[dict]):
+    s = state or {}
+    B = xn.size(0)
+    H, Hkv, Hd = m.n_heads, m.n_kv_heads, m.head_dim
+    q, qt = _stream_conv(m.q_conv, m.q_proj(xn), s.get('q_tail'))
+    offset = s.get('rope_offset', 0)
+    q = _apply_rope(m.q_norm(q.view(B, 1, H, Hd).transpose(1, 2)), offset)
+    key = _apply_rope(m.k_norm(m.k_proj(xn).view(B, 1, Hkv, Hd).transpose(1, 2)), offset)
+    value = m.v_proj(xn).view(B, 1, Hkv, Hd).transpose(1, 2)
+    past_k = s.get('k', key[:, :, :0])
+    past_v = s.get('v', value[:, :, :0])
+    all_k = torch.cat([past_k, key], dim=2)
+    if m.v_mode == 'none':
+        read_k = all_k
+        read_v = torch.cat([past_v, value], dim=2)
+    else:
+        read_k = past_k
+        if 'pending_v' in s:
+            finalized = value
+            if m.v_mode == 'vblend':
+                lam = torch.sigmoid(m.v_blend_logit.float()).to(value.dtype)
+                finalized = (1 - lam) * s['pending_v'] + lam * value
+            read_v = torch.cat([past_v, finalized], dim=2)
+        else:
+            read_v = past_v
+    if m.n_sinks:
+        rk = torch.cat([m.sink_k.expand(B, -1, -1, -1).to(key.dtype), read_k], dim=2)
+        rv = torch.cat([m.sink_v.expand(B, -1, -1, -1).to(value.dtype), read_v], dim=2)
+    else:
+        rk, rv = read_k, read_v
+    if Hkv != H:
+        rk = rk.repeat_interleave(H // Hkv, dim=1)
+        rv = rv.repeat_interleave(H // Hkv, dim=1)
+    attended = F.scaled_dot_product_attention(q, rk, rv, dropout_p=0.) if rk.size(2) else torch.zeros_like(q)
+    if m.out_gate is not None:
+        g = torch.sigmoid(m.out_gate(xn).float()).to(attended.dtype)
+        if m.gate_mode == 'head':
+            attended = (attended.transpose(1, 2) * g.unsqueeze(-1)).reshape(B, 1, -1)
+        else:
+            attended = attended.transpose(1, 2).reshape(B, 1, -1) * g
+    else:
+        attended = attended.transpose(1, 2).reshape(B, 1, -1)
+    new = {'k': all_k, 'v': read_v, 'q_tail': qt, 'rope_offset': offset + 1}
+    if m.v_mode != 'none':
+        new['pending_v'] = value
+    return m.o_proj(attended), new
+
+
+def _stream_block(m, x, state, v0=None, lattice=None, dt_norm=None):
+    s = state or {}
+    raw = s.get('lattice')
+    r = None
+    if lattice is not None:
+        r, raw = _stream_lattice(lattice, x, raw, dt_norm)
+    h = m.norm1(x)
+    if r is not None:
+        h = lattice.modulate(h, r, 'mixer')
+    vr = None
+    if isinstance(m, GDN2Block):
+        mixed, vr, mix_state = _stream_gdn(m.gdn, h, s.get('mix'), v0)
+    else:
+        mixed, mix_state = _stream_attention(m, h, s.get('mix'))
+    x = x + mixed
+    h = m.norm2(x)
+    if r is not None:
+        h = lattice.modulate(h, r, 'ffn')
+    x = x + (checkpoint(m.ffn, h, use_reentrant=False) if m.use_grad_checkpoint and m.training and torch.is_grad_enabled() else m.ffn(h))
+    return x, vr, {'mix': mix_state, 'lattice': raw}
+
+
+def _stream_stack(x, blocks, attnres, states):
+    history, new, v0 = [x], [], None
+    valid = torch.ones(x.shape[:2], dtype=torch.bool, device=x.device)
+    for i, block in enumerate(blocks):
+        h = attnres[i](history, valid=valid) if attnres is not None else history[-1]
+        out, vr, state = _stream_block(block, h, states[i] if states else None, v0)
+        if i == 0:
+            v0 = vr
+        history.append(out)
+        new.append(state)
+    return history[-1], tuple(new)
+
+
+def _stream_center(m: CentralHybridLM, x, state, byte_pos, cum_ratio):
+    s = state or {}
+    valid = torch.ones(x.shape[:2], dtype=torch.bool, device=x.device)
+    dt = 1 if 'last_byte_pos' not in s else max(1, byte_pos - s['last_byte_pos'])
+    dt_norm = x.new_full(x.shape[:2], math.log1p(dt) / math.log1p(1 / max(cum_ratio, 1e-4)), dtype=torch.float32)
+    states, new, v0, history = s.get('blocks'), [], None, [x]
+    if m.ldm is not None:
+        slots = m.spec.ldm_slots
+        M = x.new_zeros(*x.shape, slots, dtype=torch.float32)
+        P = torch.eye(slots, device=x.device).view(1, 1, slots, slots).expand(x.size(0), 1, slots, slots).clone()
+    for i, (sym, block) in enumerate(zip(m.symbols, m.blocks)):
+        lat = m.lattice[i] if m.lattice is not None else None
+        if m.ldm is not None:
+            h = m.ldm[i].read(x, M)
+        else:
+            h = m.attnres[i](history, valid=valid) if m.attnres is not None else history[-1]
+        out, vr, bs = _stream_block(block, h, states[i] if states else None, v0, lat, dt_norm)
+        if sym == 'G' and v0 is None:
+            v0 = vr
+        if m.ldm is not None:
+            delta = out - h
+            x = x + delta
+            if m.ldm[i].has_write:
+                M, P = m.ldm[i].write(delta, M, P, valid=valid)
+        else:
+            history.append(out)
+        new.append(bs)
+    return m.out_norm(x if m.ldm is not None else history[-1]), {'blocks': tuple(new), 'last_byte_pos': byte_pos, 'count': s.get('count', 0) + 1}
+
+
+def _stream_stage(m: HNetStage, x, state, observed_id, byte_pos, cum_ratio, replay, trace, row):
+    s = state or {}
+    valid = torch.ones(x.shape[:2], dtype=torch.bool, device=x.device)
+    h, enc = _stream_stack(x, m.encoder, m.enc_attnres, s.get('encoder'))
+    h = m.enc_norm(h)
+    router = m.router
+    q, k = F.normalize(router.q_proj(h).float(), dim=-1), F.normalize(router.k_proj(h).float(), dim=-1)
+    previous = s.get('router_key', k)
+    dissim = .5 * (1 - (q * previous).sum(-1))
+    logit = router.cos_scale.float() * (dissim - .5) + router.hint_proj(h).float().squeeze(-1)
+    tail = s.get('byte_tail', ())
+    last_start_byte = s.get('last_start_byte')
+    if observed_id is not None:
+        if router.script_prior is not None:
+            script_ctx = torch.tensor(
+                [(observed_id,) if last_start_byte is None else (last_start_byte, observed_id)],
+                device=x.device,
+                dtype=torch.long,
+            )
+            logit = logit + router.script_prior(script_ctx)[:, -1:]
+        if router.engram_prior is not None:
+            context = torch.tensor([tail + (observed_id,)], device=x.device, dtype=torch.long)
+            logit = logit + router.engram_prior(context)[:, -1:]
+    p = torch.sigmoid(softcap(logit, router.logit_cap))
+    count = s.get('count', 0)
+    if count == 0:
+        p = torch.ones_like(p)
+    if router.use_utf8_guard and observed_id is not None and 0x80 <= observed_id < 0xc0:
+        p = p * 0
+    natural = bool((p >= .5).item())
+    chosen = natural if replay is None or m.level_idx not in replay else bool(replay[m.level_idx][row, count].item())
+    b = p + (p.new_tensor(float(chosen)) - p).detach()
+    if trace is not None:
+        trace.append({'row': row, 'level': m.level_idx, 'index': count, 'byte_pos': byte_pos, 'p': float(p.detach()), 'natural': natural, 'chosen': chosen})
+    z = m.bottleneck_norm(m.bottleneck_lift(m.up_proj(h)))
+    inner_state = s.get('inner')
+    last_selected = s.get('last_selected_byte_pos')
+    if chosen:
+        zi, inner_state = _stream_body(m.inner, z, inner_state, None, byte_pos, cum_ratio * m.spec.target_ratio, replay, trace, row)
+        down_in = zi
+        last_selected = byte_pos
+    else:
+        down_in = z
+    zd = m.down_proj(down_in)
+    with torch.amp.autocast(device_type=x.device.type, enabled=False):
+        refresh = torch.sigmoid(m.dechunk.refresh_logit.float()).view(1, -1, 1)
+        value = zd.float().view(1, m.dechunk.n_heads, -1)
+        if 'dechunk' not in s:
+            ds = value
+        else:
+            gate = b.float().view(1, 1, 1) * refresh
+            ds = (1 - gate) * s['dechunk'] + gate * value
+    hd = ds.reshape_as(zd).to(zd.dtype)
+    if m.spec.skip_scale > 0:
+        hd = hd + m.spec.skip_scale * m.skip_proj(m.skip_dropout(h))
+    hd, dec = _stream_stack(hd, m.decoder, m.dec_attnres, s.get('decoder'))
+    need = s.get('utf8_remaining', 0)
+    script = s.get('previous_script')
+    if observed_id is not None:
+        tail = (tail + (observed_id,))[-4:]
+        if 0xc2 <= observed_id < 0xe0: need = 1
+        elif 0xe0 <= observed_id < 0xf0: need = 2
+        elif 0xf0 <= observed_id < 0xf5: need = 3
+        elif 0x80 <= observed_id < 0xc0: need = max(0, need - 1)
+        else: need = 0
+        if router.script_prior is not None:
+            cur_scr = int(router.script_prior.script_lut[observed_id])
+            if last_start_byte is None or (cur_scr != 9 and observed_id != router.script_prior.mask_id):
+                last_start_byte = observed_id
+            if not 0x80 <= observed_id < 0xc0:
+                script = cur_scr
+    new = {'encoder': enc, 'decoder': dec, 'router_key': k, 'byte_tail': tail, 'last_start_byte': last_start_byte, 'previous_script': script, 'utf8_remaining': need, 'is_doc_start': False, 'dechunk': ds, 'inner': inner_state, 'count': count + 1, 'last_selected_byte_pos': last_selected}
+    return m.dec_norm(hd), new
+
+
+def _stream_body(m, x, state, observed_id, byte_pos, cum_ratio, replay, trace, row):
+    if isinstance(m, HNetStage):
+        return _stream_stage(m, x, state, observed_id, byte_pos, cum_ratio, replay, trace, row)
+    if isinstance(m, CentralHybridLM):
+        return _stream_center(m, x, state, byte_pos, cum_ratio)
+    raise NotImplementedError('This central leaf does not expose streaming state; use the unchanged cache-free path.')
+
+
 class HierarchicalHNetLM(nn.Module):
     """Auto-assembled N-level H-Net x Stable GDN-2 Language Model."""
 
@@ -1554,7 +1826,20 @@ class HierarchicalHNetLM(nn.Module):
         *,
         compute_aux: bool = True,
         last_token_only: bool = False,
+        cache: Optional[StreamingState] = None,
+        use_cache: bool = False,
+        valid_mask: Optional[torch.Tensor] = None,
+        reset_mask: Optional[torch.Tensor] = None,
+        boundary_replay: Optional[Dict[int, torch.Tensor]] = None,
+        return_trace: bool = False,
     ) -> Dict[str, torch.Tensor]:
+        if use_cache or cache is not None:
+            if target_ids is not None and compute_aux:
+                raise ValueError('cached targets require compute_aux=False; use cache-free forward for auxiliary losses')
+            return self.forward_stream(input_ids, cache, valid_mask=valid_mask, reset_mask=reset_mask,
+                boundary_replay=boundary_replay, return_trace=return_trace, target_ids=target_ids, last_token_only=last_token_only)
+        if valid_mask is not None or reset_mask is not None or boundary_replay is not None or return_trace:
+            raise ValueError('streaming controls require use_cache=True or a cache')
         if last_token_only and target_ids is not None:
             raise ValueError("last_token_only requires target_ids=None")
         B, L = input_ids.shape
@@ -1604,19 +1889,96 @@ class HierarchicalHNetLM(nn.Module):
             })
         return out
 
+    def forward_stream(
+        self, input_ids: torch.Tensor, cache: Optional[StreamingState] = None,
+        *, valid_mask: Optional[torch.Tensor] = None, reset_mask: Optional[torch.Tensor] = None,
+        boundary_replay: Optional[Dict[int, torch.Tensor]] = None, return_trace: bool = False,
+        target_ids: Optional[torch.Tensor] = None, last_token_only: bool = False,
+    ) -> Dict[str, torch.Tensor]:
+        """Consume new bytes only; caches contain full KV history, not a bounded memory.
+
+        Padding does not advance state. reset_mask resets entire document rows.
+        LM-only targets are supported; sequence-global auxiliary losses remain on
+        the unchanged cache-free training path. No input cache tensors are mutated.
+        """
+        if input_ids.ndim != 2:
+            raise ValueError('input_ids must have shape (batch, length)')
+        B, L = input_ids.shape
+        if cache is not None and len(cache.rows) != B:
+            raise ValueError('cache batch size differs; pass a new cache or reorder rows explicitly')
+        if valid_mask is None:
+            valid_mask = torch.ones_like(input_ids, dtype=torch.bool)
+        elif valid_mask.shape != input_ids.shape or valid_mask.dtype != torch.bool:
+            raise ValueError('valid_mask must be bool with input_ids shape')
+        if reset_mask is not None and (reset_mask.shape != (B,) or reset_mask.dtype != torch.bool):
+            raise ValueError('reset_mask must be bool with shape (batch,)')
+        if last_token_only and (not L or target_ids is not None):
+            raise ValueError('last_token_only needs a nonempty input and no targets')
+        if target_ids is not None and target_ids.shape != input_ids.shape:
+            raise ValueError('target_ids must have input_ids shape')
+        rows, outputs = [], []
+        trace = [] if return_trace else None
+        for row in range(B):
+            previous = cache.rows[row] if cache is not None else None
+            if reset_mask is not None and bool(reset_mask[row]):
+                previous = None
+            body_state = previous['body'] if previous is not None else None
+            offset = previous['byte_offset'] if previous is not None else 0
+            values = []
+            for col in range(L):
+                if not bool(valid_mask[row, col]):
+                    values.append(self.embed.weight.new_zeros(1, 1, self.lm_head.in_features))
+                    continue
+                token = input_ids[row:row + 1, col:col + 1]
+                x = self.embed(token)
+                out, body_state = _stream_body(self.body, x, body_state, int(token.item()), offset, 1., boundary_replay, trace, row)
+                values.append(out)
+                offset += 1
+            outputs.append(torch.cat(values, dim=1) if values else self.embed.weight.new_zeros(1, 0, self.lm_head.in_features))
+            rows.append({'body': body_state, 'byte_offset': offset} if offset else None)
+        h = torch.cat(outputs, dim=0)
+        logits = self.lm_head(h[:, -1:] if last_token_only else h)
+        if self.cfg.lm_softcap > 0:
+            logits = softcap(logits, self.cfg.lm_softcap)
+        result = {'logits': logits, 'cache': StreamingState(tuple(rows))}
+        if trace is not None:
+            result['stream_trace'] = trace
+        if target_ids is not None:
+            loss = F.cross_entropy(logits[valid_mask], target_ids[valid_mask]) if valid_mask.any() else logits.sum() * 0
+            result.update(loss=loss, lm_loss=loss)
+        return result
+
+    def prefill(self, input_ids: torch.Tensor, **kwargs):
+        """Start a new stream. Event-wise prefill prioritizes state equivalence."""
+        return self.forward_stream(input_ids, **kwargs)
+
+    def step(self, input_ids: torch.Tensor, cache: StreamingState, **kwargs):
+        if input_ids.ndim != 2 or input_ids.size(1) != 1:
+            raise ValueError('step expects exactly one new byte per row')
+        return self.forward_stream(input_ids, cache, **kwargs)
+
     @torch.inference_mode()
-    def generate(self, prompt_ids: torch.Tensor, max_new_tokens: int = 32, temperature: float = 0.8) -> torch.Tensor:
-        self.eval()
-        ids = prompt_ids.clone()
-        for _ in range(max_new_tokens):
-            logits = self(ids, compute_aux=False, last_token_only=True)["logits"][:, -1, :]
-            if temperature <= 0.0:
-                nxt = logits.argmax(dim=-1, keepdim=True)
-            else:
-                probs = F.softmax(logits.float() / temperature, dim=-1)
-                nxt = torch.multinomial(probs, num_samples=1)
-            ids = torch.cat([ids, nxt], dim=1)
-        return ids
+    def generate(self, prompt_ids: torch.Tensor, max_new_tokens: int = 32, temperature: float = 0.8, *, use_cache: bool = False) -> torch.Tensor:
+        was_training = self.training
+        try:
+            self.eval()
+            if prompt_ids.ndim != 2 or not prompt_ids.size(1):
+                raise ValueError('generation needs a nonempty prompt')
+            ids = prompt_ids.clone()
+            cached = self.prefill(ids, last_token_only=True) if use_cache and max_new_tokens > 0 else None
+            for i in range(max_new_tokens):
+                logits = (cached if use_cache else self(ids, compute_aux=False, last_token_only=True))['logits'][:, -1]
+                if temperature <= 0.:
+                    nxt = logits.argmax(dim=-1, keepdim=True)
+                else:
+                    probs = F.softmax(logits.float() / temperature, dim=-1)
+                    nxt = torch.multinomial(probs, num_samples=1)
+                ids = torch.cat([ids, nxt], dim=1)
+                if use_cache and i + 1 < max_new_tokens:
+                    cached = self.step(nxt, cached['cache'], last_token_only=True)
+            return ids
+        finally:
+            self.train(was_training)
 
     def describe(self) -> str:
         """Return a human-readable summary table of levels, dimensions, parameter counts, and ratios."""
