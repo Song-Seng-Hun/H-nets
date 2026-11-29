@@ -6,6 +6,7 @@ from hnets.model import (
     PRESETS,
     apply_weight_programming,
     expand_hierarchical_checkpoint,
+    inspect_hierarchical_chunks,
     load_outer_from_stage1,
     make_config,
 )
@@ -22,6 +23,7 @@ __all__ = [
     "PRESETS",
     "apply_weight_programming",
     "expand_hierarchical_checkpoint",
+    "inspect_hierarchical_chunks",
     "load_outer_from_stage1",
     "make_config",
     "NorMuonAdamW",

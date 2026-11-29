@@ -41,6 +41,7 @@ from hnets.model import (
     HierarchicalHNetLM,
     _run_gdn_stack,
     apply_weight_programming,
+    inspect_hierarchical_chunks,
     make_config,
 )
 from hnets.optim import (
@@ -195,31 +196,8 @@ def evaluate_multilingual(
 
 @torch.no_grad()
 def preview_l1_chunks(model: HierarchicalHNetLM, text: str, device: torch.device, amp_dtype: torch.dtype) -> str:
-    """Visualize where L1 router places chunk boundaries '|' on a sample sentence."""
-    model.eval()
-    ids = torch.tensor(encode_utf8(text, model.cfg.bos_id), dtype=torch.long, device=device).unsqueeze(0)
-    valid = torch.ones_like(ids, dtype=torch.bool)
-    with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=(device.type == "cuda")):
-        x = model.embed(ids)
-        stage = model.body
-        # Run L1 encoder + router to inspect actual boundaries
-        h = _run_gdn_stack(x, stage.encoder, stage.enc_attnres, valid=valid)
-        h = stage.enc_norm(h) * valid.unsqueeze(-1).to(h.dtype)
-        _, b = stage.router(h, valid=valid, observed_ids=ids)
-    b_list = b[0].cpu().tolist()
-    id_list = ids[0].cpu().tolist()
-    chunks: List[str] = []
-    cur: List[int] = []
-    for idx in range(1, len(id_list)):
-        if b_list[idx] > 0.5 and cur:
-            chunks.append(bytes(cur).decode("utf-8", errors="replace"))
-            cur = []
-        if 0 <= id_list[idx] <= 255:
-            cur.append(id_list[idx])
-    if cur:
-        chunks.append(bytes(cur).decode("utf-8", errors="replace"))
-    model.train()
-    return "|".join(chunks)
+    """Visualize dynamic chunk boundaries across all H-Net levels ('|' L1, '||' L2, '|||' L3)."""
+    return str(inspect_hierarchical_chunks(model, text, device=device, amp_dtype=amp_dtype)["combined"])
 
 
 def save_checkpoint_atomic(path: Path, payload: dict) -> None:

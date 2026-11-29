@@ -2191,6 +2191,102 @@ def run_self_tests() -> None:
     print("\nALL SELF-TESTS PASSED!")
 
 
+@torch.no_grad()
+def inspect_hierarchical_chunks(
+    model: HierarchicalHNetLM,
+    text: str,
+    device: Optional[torch.device] = None,
+    amp_dtype: Optional[torch.dtype] = None,
+) -> Dict[str, object]:
+    """
+    Trace dynamic chunk boundaries across ALL H-Net stages (L1, L2, L3, ...).
+
+    Returns:
+      - `combined`: single-line text with `|` (L1), `||` (L2), `|||` (L3), ...
+      - `levels`: per-level list of dicts (`level`, `chunks`, `bytes`, `ratio_vs_parent`,
+        `ratio_vs_bytes`, `text`)
+    """
+    was_training = model.training
+    model.eval()
+    if device is None:
+        device = next(model.parameters()).device
+    if amp_dtype is None:
+        amp_dtype = torch.bfloat16 if (device.type == "cuda" and torch.cuda.is_bf16_supported()) else torch.float16
+
+    raw_bytes = list(text.encode("utf-8"))
+    id_list = [model.cfg.bos_id] + raw_bytes
+    ids = torch.tensor(id_list, dtype=torch.long, device=device).unsqueeze(0)
+    valid = torch.ones_like(ids, dtype=torch.bool)
+    n_total = len(id_list)
+    n_bytes = max(1, len(raw_bytes))
+
+    depth_at_pos = [0] * n_total
+    per_level_sets: List[Tuple[int, int, set]] = []  # (level_num, parent_len, orig_pos_set)
+
+    with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=(device.type == "cuda")):
+        x = model.embed(ids)
+        cur_valid = valid
+        cur_pos = torch.arange(n_total, device=device, dtype=torch.long)
+        stage = model.body
+        while isinstance(stage, HNetStage):
+            lvl = stage.level_idx + 1
+            h = _run_gdn_stack(x, stage.encoder, stage.enc_attnres, valid=cur_valid)
+            h = stage.enc_norm(h) * cur_valid.unsqueeze(-1).to(h.dtype)
+            byte_ids = ids if stage.level_idx == 0 else None
+            _, b = stage.router(h, valid=cur_valid, observed_ids=byte_ids)
+            z_inner_all = stage.bottleneck_norm(stage.bottleneck_lift(stage.up_proj(h)))
+            packed, _, indices, inner_valid = pack_selected_chunks(z_inner_all, b, cur_valid)
+
+            sel_local = indices[0]
+            sel_orig = cur_pos.index_select(0, sel_local)
+            orig_list = sel_orig.detach().cpu().tolist()
+            parent_len = int(cur_valid[0].sum().item())
+            for orig_idx in orig_list:
+                if 0 <= orig_idx < n_total:
+                    depth_at_pos[orig_idx] = lvl
+            per_level_sets.append((lvl, parent_len, set(orig_list)))
+
+            x = packed
+            cur_valid = inner_valid
+            cur_pos = sel_orig
+            stage = stage.inner
+
+    def _render(marker_fn) -> str:
+        parts: List[str] = []
+        cur: List[int] = []
+        for idx in range(1, n_total):
+            mk = marker_fn(idx)
+            if mk and cur:
+                parts.append(bytes(cur).decode("utf-8", errors="replace"))
+                parts.append(mk)
+                cur = []
+            if 0 <= id_list[idx] <= 255:
+                cur.append(id_list[idx])
+        if cur:
+            parts.append(bytes(cur).decode("utf-8", errors="replace"))
+        return "".join(parts)
+
+    combined = _render(lambda idx: "|" * depth_at_pos[idx] if depth_at_pos[idx] > 0 else "")
+    levels = []
+    for lvl, parent_len, pos_set in per_level_sets:
+        # Exclude BOS (pos 0) when counting text chunks, keep at least 1 if non-empty
+        text_marks = sum(1 for p in pos_set if p >= 1)
+        chunks_cnt = max(1, text_marks) if raw_bytes else 0
+        lvl_text = _render(lambda idx, ps=pos_set, lv=lvl: ("|" * lv) if idx in ps else "")
+        levels.append({
+            "level": lvl,
+            "chunks": chunks_cnt,
+            "bytes": len(raw_bytes),
+            "ratio_vs_parent": len(pos_set) / max(1, parent_len),
+            "ratio_vs_bytes": chunks_cnt / n_bytes,
+            "text": lvl_text,
+        })
+
+    if was_training:
+        model.train()
+    return {"combined": combined, "levels": levels}
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Recursive N-Level H-Net x GDN-2 Builder")
     parser.add_argument("--preset", type=str, default="", help=f"Print one preset table ({', '.join(PRESETS)})")
