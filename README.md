@@ -89,3 +89,7 @@ python scripts/merge_checkpoints.py --inputs ckpt_a.pt ckpt_b.pt --output merged
 ## Notes
 - Weights (`*.pt`), datasets, caches, and logs are excluded via `.gitignore`.
 - No external custom CUDA/Triton kernels are required — runs in standard PyTorch 2.x.
+
+## License
+
+This project is licensed under the [Apache License 2.0](LICENSE).
