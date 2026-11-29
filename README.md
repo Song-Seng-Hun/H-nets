@@ -7,7 +7,7 @@ Pure-PyTorch **N-level hierarchical UTF-8 byte-level language model** (tokenizer
 ## Key Architecture Highlights
 
 - **Tokenizer-Free Multilingual UTF-8 (`vocab=258`)**: Raw UTF-8 bytes (`0..255`) + `256=BOS` + `257=MASK/PAD`, with byte-level UTF-8 boundary guard, script-transition prior, and Engram router prior strictly attached to Level 0.
-- **Recursive N-Level U-Net Builder (`hnet_hierarchical.py`)**:
+- **Recursive N-Level U-Net Builder (`hnets/model.py`)**:
   - **`2L_110M` (115.17M, 1st Target)**: `L1 (d=384, 2+2L GDN-2, r=0.25)` → `Center (d=1024, GGGA×2 = G6+A2)`.
   - **`3L_150M_384` (150.49M, 3-Level Target)**: `L1 (384, r=1/4)` → `L2 (768, r=1/3)` → `L3 Center (1024, GGGA×2)`.
 - **Verified Core Primitives**:
@@ -18,25 +18,27 @@ Pure-PyTorch **N-level hierarchical UTF-8 byte-level language model** (tokenizer
 
 ---
 
-## Current Training Status (2026-11-29, Local RTX 2060 6GB)
+## Training Results (2026-11-30, Local RTX 2060 6GB)
 
 | Stage | Model | Steps | Data Seen | Best Held-out Eval (`mean`) | Peak VRAM | Status |
 | :--- | :--- | :---: | :---: | :---: | :---: | :--- |
 | Stage 1 (L1 Pre-align) | `L1_prealign_384` (17.46M) | 6,000 / 6,000 | 49.2 MB (`ko/en/ja` Wiki) | `2.0614` (`ko 1.49 / en 2.23 / ja 1.27 / code 3.26`) | 2.02 GB | Completed |
-| Stage 2 (Progressive 2L) | `2L_110M` (115.17M) | 2,425 / 5,000 | +19.9 MB (unseen Wiki) | **`1.9646`** (@ step 2,250, WSD plateau) | 5.48 GB | Running |
+| Stage 2 (Progressive 2L) | `2L_110M` (115.17M) | 5,000 / 5,000 | +41.0 MB (unseen Wiki) | **`1.8867`** (`ko 1.39 / en 2.06 / ja 1.16 / code 2.94`) | 6.16 GB | Completed (0 NaNs) |
 
-### Live Multilingual Generation Samples + L1 Chunk Boundaries (`2L_110M` @ step 2,250, `temp=0.8`, tokenizer-free)
-> `|` marks dynamic L1 chunk boundaries chosen by the router (target `r = 0.25`). Trailing `` on JA is simply the 56-byte generation length cutoff.
+> During the WSD cosine decay phase (steps 3,750–5,000), held-out eval dropped from `1.9904` (step 3,500) to **`1.8867`** (step 5,000, `-0.1747` vs Stage 1 L1).
 
-- **Korean (`23 chunks / 82 B = 0.28`)**
-  - Text: `대한민국의 수도는 단싱 보직 가수가 검찰적으로 영쓰한 부무`
-  - Chunks: `대|한|민|국|의 |수|도|는 |단|싱 |보|직 |가|수|가 |검찰|적|으로 |영|쓰|한 |부|무`
-- **English (`16 chunks / 80 B = 0.20`)**
-  - Text: `Artificial intelligence and Local Addieral Southern Endristment Scient Min-comme`
-  - Chunks: `Ar|ti|ficial in|telligence an|d Local |Addieral |Sou|thern |En|dris|tmen|t |Scien|t |Min|-comme`
-- **Japanese (`20 chunks / 78 B = 0.26`)**
-  - Text: `日本語の文章は多い。なお、ノープマの弟は京阪に戦い`
-  - Chunks: `日本語|の|文章|は|多|い|。|な|お、|ノ|ー|プ|マ|の|弟|は|京阪|に|戦|い`
+### Multilingual Generation Samples + L1 Chunk Boundaries (`2L_110M` `best.pt` @ step 5,000, `temp=0.8`, tokenizer-free)
+> `|` marks dynamic L1 chunk boundaries chosen by the router (target `r = 0.25`).
+
+- **Korean (`27 chunks / 105 B = 0.257`)**
+  - Text: `대한민국의 수도는 마쓰다이라 있는 방송에서 제6:20이 있다.  왕카  같이 보기 L`
+  - Chunks: `대한|민국의 |수도|는 |마|쓰|다|이|라 |있는 |방송|에|서 |제|6|:20|이| |있|다|.  |왕|카  |같|이 |보기 |L`
+- **English (`27 chunks / 104 B = 0.260`)**
+  - Text: `Artificial intelligence convoy of Servited States.  The May Alice Islands, and remaining in the made per`
+  - Chunks: `Ar|tificial in|telligence |con|voy of Ser|vi|te|d |St|a|te|s.  |The |May Alice |Isla|n|ds|, a|n|d |rem|aini|n|g in |the m|a|de per`
+- **Japanese (`23 chunks / 101 B = 0.228`)**
+  - Text: `日本語の文章は、美術の小説から「シュリームランジャーズ」と呼ぶ。  そ`
+  - Chunks: `日|本語|の|文章|は、|美術|の|小説|か|ら|「|シ|ュ|リ|ーム|ラン|ジャ|ーズ|」と|呼|ぶ|。  |そ`
 
 ---
 
