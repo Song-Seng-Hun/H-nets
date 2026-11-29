@@ -46,6 +46,7 @@ from hnets.model import (
 )
 from hnets.optim import (
     NorMuonAdamW,
+    amp_dtype_for,
     mom_warmup_val,
     wsd_lr_mult,
 )
@@ -217,6 +218,8 @@ def main() -> None:
     ap.add_argument("--seq-len", type=int, default=512)
     ap.add_argument("--batch-size", type=int, default=4)
     ap.add_argument("--grad-accum", type=int, default=4)
+    ap.add_argument("--amp", choices=("auto", "bf16", "fp16"), default="auto")
+    ap.add_argument("--grad-checkpoint", action="store_true")
     ap.add_argument("--lr", type=float, default=6e-4)
     ap.add_argument("--muon-lr", type=float, default=0.025)
     ap.add_argument("--wd", type=float, default=0.05)
@@ -230,7 +233,8 @@ def main() -> None:
 
     set_seed(42)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    amp_dtype = torch.bfloat16 if (device.type == "cuda" and torch.cuda.is_bf16_supported()) else torch.float16
+    amp_dtype = amp_dtype_for(args.amp, device)
+    scaler = torch.amp.GradScaler("cuda", enabled=(device.type == "cuda" and amp_dtype == torch.float16), init_scale=256.0)
     if device.type == "cuda":
         torch.backends.cuda.matmul.allow_tf32 = True
         torch.backends.cudnn.allow_tf32 = True
@@ -254,6 +258,7 @@ def main() -> None:
         head_dim=64,
         sigreg_num_slices=64,
     )
+    cfg.use_grad_checkpoint = args.grad_checkpoint
     model = HierarchicalHNetLM(cfg).to(device)
     print(model.describe(), flush=True)
 
@@ -274,6 +279,8 @@ def main() -> None:
         ckpt = torch.load(latest_path, map_location="cpu", weights_only=False)
         model.load_state_dict(ckpt["model"])
         optimizer.load_state_dict(ckpt["optimizer"])
+        if scaler.is_enabled() and ckpt.get("scaler"):
+            scaler.load_state_dict(ckpt["scaler"])
         start_step = int(ckpt["step"])
         best_eval = float(ckpt.get("best_eval", float("inf")))
         print(f"[Resumed] from {latest_path} @ step {start_step} (best_eval={best_eval:.4f})", flush=True)
@@ -317,7 +324,7 @@ def main() -> None:
             if not torch.isfinite(loss):
                 bad_batch = True
                 break
-            loss.backward()
+            scaler.scale(loss).backward()
             lm_acc += out["lm_loss"].item() / args.grad_accum
             sig_acc += out["sigreg_loss"].item() / args.grad_accum
             rat_acc += out["L1_ratio"].item() / args.grad_accum
@@ -328,14 +335,18 @@ def main() -> None:
             print(f"[warn] step {step}: non-finite loss, skipped (total skipped={skipped_nan})", flush=True)
             continue
 
+        scaler.unscale_(optimizer)
         gn = float(torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0).item())
         if not math.isfinite(gn):
+            # Unscale recorded overflow; update once at this skipped optimizer boundary.
+            scaler.update()
             skipped_nan += 1
             optimizer.zero_grad(set_to_none=True)
             print(f"[warn] step {step}: non-finite grad_norm={gn}, skipped (total skipped={skipped_nan})", flush=True)
             continue
 
-        optimizer.step()
+        scaler.step(optimizer)
+        scaler.update()
 
         if step == start_step + 1 or step % args.log_every == 0 or step == args.steps:
             elapsed = time.perf_counter() - t0
@@ -381,6 +392,7 @@ def main() -> None:
                 "best_eval": best_eval,
                 "model": model.state_dict(),
                 "optimizer": optimizer.state_dict(),
+                "scaler": scaler.state_dict(),
             }
             save_checkpoint_atomic(latest_path, payload)
             # Keep periodic milestones every 2000 steps (lightweight: weights only)

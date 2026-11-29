@@ -3,23 +3,45 @@
 from __future__ import annotations
 
 import math
+from functools import lru_cache
 
 import torch
 
 
+@lru_cache(maxsize=None)
+def _native_cuda_dtype(device: torch.device) -> torch.dtype:
+    with torch.cuda.device(device):
+        return torch.bfloat16 if torch.cuda.is_bf16_supported(including_emulation=False) else torch.float16
+
+
+def amp_dtype_for(mode: str, device: torch.device) -> torch.dtype:
+    if device.type != "cuda":
+        return torch.float32
+    if mode == "auto":
+        return _native_cuda_dtype(device)
+    return {"bf16": torch.bfloat16, "fp16": torch.float16}[mode]
+
+
 def zeropower_via_newtonschulz5(G: torch.Tensor, steps: int = 5) -> torch.Tensor:
-    """5-step Newton-Schulz orthogonalization for 2D gradient/momentum matrices."""
+    """Normalize in FP32 before native low-precision Newton-Schulz iterations."""
     assert G.ndim == 2
     a, b, c = (3.4445, -4.7750, 2.0315)
-    X = G.bfloat16() if G.is_cuda else G.float()
+    X = G.float()
     transposed = X.size(0) > X.size(1)
     if transposed:
         X = X.T
-    X = X / (X.norm() + 1e-7)
+    norm = X.norm()
+    if not torch.isfinite(norm):
+        raise FloatingPointError("non-finite Newton-Schulz input norm")
+    X = X / (norm + 1e-7)
+    if G.is_cuda:
+        X = X.to(_native_cuda_dtype(G.device))
     for _ in range(steps):
         A = X @ X.T
         B = b * A + c * (A @ A)
         X = a * X + B @ X
+    if not torch.isfinite(X).all():
+        raise FloatingPointError("non-finite Newton-Schulz result")
     return (X.T if transposed else X).to(G.dtype)
 
 

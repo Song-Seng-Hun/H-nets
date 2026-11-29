@@ -25,6 +25,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
 
 
 # ---------------------------------------------------------------------------
@@ -263,6 +264,7 @@ class GDN2Block(nn.Module):
         )
         self.norm2 = RMSNorm(dim)
         self.ffn = SwiGLU(dim, hidden_mult=ffn_mult)
+        self.use_grad_checkpoint = False
 
     def forward_with_v(
         self,
@@ -281,7 +283,10 @@ class GDN2Block(nn.Module):
         h2 = self.norm2(x)
         if r is not None:
             h2 = lattice.modulate(h2, r, "ffn")
-        x = x + self.ffn(h2)
+        if self.use_grad_checkpoint and self.training and torch.is_grad_enabled():
+            x = x + checkpoint(self.ffn, h2, use_reentrant=False)
+        else:
+            x = x + self.ffn(h2)
         if valid is not None:
             x = x * valid.unsqueeze(-1).to(x.dtype)
         return x, v_raw
@@ -349,6 +354,7 @@ class CausalAttnBlock(nn.Module):
 
         self.norm2 = RMSNorm(dim)
         self.ffn = SwiGLU(dim, hidden_mult=ffn_mult)
+        self.use_grad_checkpoint = False
 
     def forward(
         self,
@@ -416,7 +422,10 @@ class CausalAttnBlock(nn.Module):
         h2 = self.norm2(x)
         if r is not None:
             h2 = lattice.modulate(h2, r, "ffn")
-        x = x + self.ffn(h2)
+        if self.use_grad_checkpoint and self.training and torch.is_grad_enabled():
+            x = x + checkpoint(self.ffn, h2, use_reentrant=False)
+        else:
+            x = x + self.ffn(h2)
         if valid is not None:
             x = x * valid.unsqueeze(-1).to(x.dtype)
         return x
@@ -891,10 +900,17 @@ def bottleneck_decorr_loss(z: torch.Tensor) -> torch.Tensor:
         mean = zf.mean(dim=0)
         mean_loss = mean.pow(2).mean()
         zc = zf - mean
-        cov = (zc.T @ zc) / max(1, zf.size(0) - 1)
-        diag = cov.diagonal()
+        denom = max(1, zf.size(0) - 1)
+        if zf.size(0) < zf.size(1):
+            gram = (zc @ zc.T) / denom
+            diag = zc.pow(2).sum(dim=0) / denom
+            frob_sq = gram.pow(2).sum()
+        else:
+            cov = (zc.T @ zc) / denom
+            diag = cov.diagonal()
+            frob_sq = cov.pow(2).sum()
         var_loss = (diag - 1.0).pow(2).mean()
-        off_sq = (cov.pow(2).sum() - diag.pow(2).sum()) / (zf.size(1) * (zf.size(1) - 1))
+        off_sq = (frob_sq - diag.pow(2).sum()) / (zf.size(1) * (zf.size(1) - 1))
         return mean_loss + 0.25 * var_loss + 10.0 * off_sq
 
 
@@ -1042,6 +1058,7 @@ class HierarchicalHNetConfig:
     sigreg_weight: float = 0.6
     sigreg_num_slices: int = 256
     decorr_weight: float = 0.05
+    use_grad_checkpoint: bool = False
 
     @property
     def num_levels(self) -> int:
@@ -1434,6 +1451,7 @@ class HNetStage(nn.Module):
         observed_ids: Optional[torch.Tensor] = None,
         byte_pos: Optional[torch.Tensor] = None,
         cum_ratio: float = 1.0,
+        compute_aux: bool = True,
     ) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
         # 1. Outer encoder at current resolution
         h = _run_gdn_stack(x, self.encoder, self.enc_attnres, valid=valid)
@@ -1455,19 +1473,22 @@ class HNetStage(nn.Module):
         inner_pos = byte_pos.gather(1, safe_idx)
 
         # 4. Bottleneck regularization strictly on selected valid chunks
-        z_chunks = (packed * packed_b.unsqueeze(-1))[inner_valid]
-        sigreg_loss = self.sigreg(z_chunks)
-        decorr_loss = bottleneck_decorr_loss(z_chunks) if self.cfg.decorr_weight > 0.0 else h.new_zeros(())
-        r_loss = ratio_balance_loss(p, b, self.spec.target_ratio, valid)
-        actual_ratio = (b.detach().float() * valid.float()).sum() / valid.float().sum().clamp(min=1.0)
+        if compute_aux:
+            z_chunks = (packed * packed_b.unsqueeze(-1))[inner_valid]
+            sigreg_loss = self.sigreg(z_chunks)
+            decorr_loss = bottleneck_decorr_loss(z_chunks) if self.cfg.decorr_weight > 0.0 else h.new_zeros(())
+            r_loss = ratio_balance_loss(p, b, self.spec.target_ratio, valid)
+            actual_ratio = (b.detach().float() * valid.float()).sum() / valid.float().sum().clamp(min=1.0)
 
         # 5. Recurse into inner stage or central LM
+        inner_kwargs = {"compute_aux": compute_aux} if isinstance(self.inner, HNetStage) else {}
         inner_out, inner_metrics = self.inner(
             packed,
             valid=inner_valid,
             observed_ids=None,
             byte_pos=inner_pos,
             cum_ratio=cum_ratio * self.spec.target_ratio,
+            **inner_kwargs,
         )
 
         # 6. Scatter back & dechunk to current resolution
@@ -1486,13 +1507,14 @@ class HNetStage(nn.Module):
         h_dec = _run_gdn_stack(h_dec, self.decoder, self.dec_attnres, valid=valid)
         h_dec = self.dec_norm(h_dec) * valid.unsqueeze(-1).to(h_dec.dtype)
 
-        tag = f"L{self.level_idx + 1}"
         metrics = dict(inner_metrics)
-        metrics[f"{tag}_ratio"] = actual_ratio
-        metrics[f"{tag}_ratio_loss"] = r_loss
-        metrics[f"{tag}_sigreg_loss"] = sigreg_loss
-        metrics[f"{tag}_decorr_loss"] = decorr_loss
-        metrics[f"{tag}_inner_len"] = inner_valid.float().sum(dim=1).mean()
+        if compute_aux:
+            tag = f"L{self.level_idx + 1}"
+            metrics[f"{tag}_ratio"] = actual_ratio
+            metrics[f"{tag}_ratio_loss"] = r_loss
+            metrics[f"{tag}_sigreg_loss"] = sigreg_loss
+            metrics[f"{tag}_decorr_loss"] = decorr_loss
+            metrics[f"{tag}_inner_len"] = inner_valid.float().sum(dim=1).mean()
         return h_dec, metrics
 
 
@@ -1521,16 +1543,27 @@ class HierarchicalHNetLM(nn.Module):
 
         self.body = inner_mod
         self.lm_head = nn.Linear(outer_dim, cfg.vocab_size, bias=False)
+        for block in self.modules():
+            if isinstance(block, (GDN2Block, CausalAttnBlock)):
+                block.use_grad_checkpoint = cfg.use_grad_checkpoint
 
     def forward(
         self,
         input_ids: torch.Tensor,
         target_ids: Optional[torch.Tensor] = None,
+        *,
+        compute_aux: bool = True,
+        last_token_only: bool = False,
     ) -> Dict[str, torch.Tensor]:
+        if last_token_only and target_ids is not None:
+            raise ValueError("last_token_only requires target_ids=None")
         B, L = input_ids.shape
         valid = torch.ones((B, L), device=input_ids.device, dtype=torch.bool)
         h = self.embed(input_ids)
-        h_out, metrics = self.body(h, valid=valid, observed_ids=input_ids)
+        body_kwargs = {"compute_aux": compute_aux} if isinstance(self.body, HNetStage) else {}
+        h_out, metrics = self.body(h, valid=valid, observed_ids=input_ids, **body_kwargs)
+        if last_token_only:
+            h_out = h_out[:, -1:]
         logits = self.lm_head(h_out)
         if self.cfg.lm_softcap > 0.0:
             logits = softcap(logits, self.cfg.lm_softcap)
@@ -1540,6 +1573,9 @@ class HierarchicalHNetLM(nn.Module):
 
         if target_ids is not None:
             lm_loss = F.cross_entropy(logits.reshape(-1, self.cfg.vocab_size), target_ids.reshape(-1))
+            if not compute_aux:
+                out.update(loss=lm_loss, lm_loss=lm_loss)
+                return out
             # Preserve each existing stage's auxiliary loss weight via per-stage aux_loss_scale (no / n_stages dilution)
             ratio_loss = sum(
                 (self.cfg.stages[i].aux_loss_scale * metrics[f"L{i + 1}_ratio_loss"] for i in range(len(self.cfg.stages))),
@@ -1568,12 +1604,12 @@ class HierarchicalHNetLM(nn.Module):
             })
         return out
 
-    @torch.no_grad()
+    @torch.inference_mode()
     def generate(self, prompt_ids: torch.Tensor, max_new_tokens: int = 32, temperature: float = 0.8) -> torch.Tensor:
         self.eval()
         ids = prompt_ids.clone()
         for _ in range(max_new_tokens):
-            logits = self(ids)["logits"][:, -1, :]
+            logits = self(ids, compute_aux=False, last_token_only=True)["logits"][:, -1, :]
             if temperature <= 0.0:
                 nxt = logits.argmax(dim=-1, keepdim=True)
             else:
