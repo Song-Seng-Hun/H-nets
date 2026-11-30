@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import math
+from functools import lru_cache
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Sequence, Tuple
 
@@ -77,6 +78,21 @@ class LowRankGate(nn.Module):
         return self.up(self.down(x))
 
 
+@lru_cache(maxsize=32)
+def _gdn_wy_constants(chunk_size: int, device: torch.device):
+    """Immutable, bounded constants; normal tensors even after cached inference.
+
+    Blocking CPU-to-device copies finish initialization before another CUDA
+    stream can reuse the cache. Constants never enter the model state_dict.
+    """
+    with torch.inference_mode(False), torch.no_grad():
+        pos = torch.arange(chunk_size, device="cpu")
+        block_strict = pos[None, :] >= pos[:, None]
+        block_causal = pos[None, :] > pos[:, None]
+        eye = torch.eye(chunk_size, device="cpu", dtype=torch.float32)
+        return tuple(t.to(device, non_blocking=False) for t in (block_strict, block_causal, eye))
+
+
 def _gdn_wy(q_f, k_f, e_f, v_tilde, log_alpha, C, initial=None):
     """Shared chunked WY recurrence, including a caller-owned initial state."""
     B, L, H, K = q_f.shape
@@ -96,9 +112,7 @@ def _gdn_wy(q_f, k_f, e_f, v_tilde, log_alpha, C, initial=None):
     e_c = e_f.transpose(1, 2).view(B, H, num_chunks, C, K)
     v_c = v_tilde.transpose(1, 2).view(B, H, num_chunks, C, K)
 
-    strict_lower = torch.tril(torch.ones(C, C, device=q_f.device, dtype=torch.bool), diagonal=-1)
-    causal_lower = torch.tril(torch.ones(C, C, device=q_f.device, dtype=torch.bool), diagonal=0)
-    eye = torch.eye(C, device=q_f.device, dtype=torch.float32)
+    block_strict, block_causal, eye = _gdn_wy_constants(C, q_f.device)
 
     la = log_alpha.transpose(1, 2).view(B, H, num_chunks, C, K)
     g = la.cumsum(dim=-2)
@@ -111,14 +125,16 @@ def _gdn_wy(q_f, k_f, e_f, v_tilde, log_alpha, C, initial=None):
     q_pos = q_c * exp_pos
 
     ek = torch.matmul(e_pos, k_neg.transpose(-1, -2))
-    A = eye + torch.where(strict_lower, ek, torch.zeros_like(ek))
+    A = eye + ek.masked_fill(block_strict, 0.0)
 
+    g_exp = g.exp()
     U = torch.linalg.solve_triangular(A, v_c, upper=False, unitriangular=True)
-    W = torch.linalg.solve_triangular(A, e_c * g.exp(), upper=False, unitriangular=True)
+    W = torch.linalg.solve_triangular(A, e_c * g_exp, upper=False, unitriangular=True)
 
     qk_raw = torch.matmul(q_pos, k_neg.transpose(-1, -2))
-    qk = torch.where(causal_lower, qk_raw, torch.zeros_like(qk_raw))
-    q_scaled = q_c * g.exp()
+    qk = qk_raw.masked_fill(block_causal, 0.0)
+    q_scaled = q_c * g_exp
+    del g_exp  # Autograd retains what backward needs; inference releases it here.
     g_end = g[..., -1:, :]
     k_decay_end = k_c * (g_end - g).clamp(min=-30.0, max=0.0).exp()
     chunk_decay = g_end.exp().transpose(-1, -2)
@@ -2734,6 +2750,38 @@ def _test_decode_prefill(device):
         del model
 
 
+def _test_wy_constant_cache(device):
+    """Inference-first cache must support training; scalar recurrence is the oracle."""
+    torch.manual_seed(1234)
+    B, L, H, K, C = 1, 9, 2, 4, 7
+    q = F.normalize(torch.randn(B, L, H, K, device=device), dim=-1) / K ** .5
+    k = F.normalize(torch.randn_like(q), dim=-1) * .7
+    inputs = [q, k, k.clone(), torch.randn_like(q) * .2,
+              -torch.rand_like(q) * .7, torch.randn(B, H, K, K, device=device) * .1]
+    with torch.inference_mode():
+        _gdn_wy(*inputs[:5], C, inputs[5])
+    assert all(not t.is_inference() for t in _gdn_wy_constants(C, device))
+    results, gradients = [], []
+    for use_wy in (False, True):
+        args = [t.detach().clone().requires_grad_() for t in inputs]
+        if use_wy:
+            out, state = _gdn_wy(*args[:5], C, args[5])
+        else:
+            state, values = args[5], []
+            for i in range(L):
+                decayed = args[4][:, i].exp().unsqueeze(-1) * state
+                residual = args[3][:, i] - (args[2][:, i].unsqueeze(-2) @ decayed).squeeze(-2)
+                state = decayed + args[1][:, i].unsqueeze(-1) * residual.unsqueeze(-2)
+                values.append(args[0][:, i].unsqueeze(-2) @ state)
+            out = torch.cat(values, dim=2)
+        (out.square().mean() + state.square().mean()).backward()
+        results.append((out, state))
+        gradients.append([t.grad for t in args])
+    for a, b in zip(results[0] + tuple(gradients[0]), results[1] + tuple(gradients[1])):
+        torch.testing.assert_close(a, b, atol=1e-5, rtol=0.)
+    print('[WY cache] inference-first training + scalar forward/state/all-input-gradient parity OK')
+
+
 def run_self_tests() -> None:
     print("=== [1] Auto-Assembly Preset Parameter Tables (meta device) ===")
     for key in ("2L_65M", "2L_110M", "2L_150M", "3L_150M_384", "3L_160M_512"):
@@ -2858,6 +2906,7 @@ def run_self_tests() -> None:
     print(f"[LDM 2L_dev] loss={out_l['loss'].item():.4f} | causal={c_l:.1e} | grad_none=0 grad_bad=0 | OK")
 
     _test_decode_prefill(device)
+    _test_wy_constant_cache(device)
     print("\nALL SELF-TESTS PASSED!")
 
 
