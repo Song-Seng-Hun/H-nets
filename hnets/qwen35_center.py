@@ -24,6 +24,9 @@ from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
+
+from hnets.model import HorizontalLatticeStream
 
 
 @dataclass
@@ -46,6 +49,8 @@ class Qwen35CenterConfig:
     layer_indices: Tuple[int, ...] = (0, 1, 2, 3, 4, 5, 6, 7)
     enable_gdn2_gamma: bool = True
     use_grad_checkpoint: bool = False
+    use_lattice: bool = False
+    lattice_dim: int = 64
 
     def layer_type_for_src_idx(self, src_idx: int) -> str:
         return "full_attention" if (src_idx + 1) % self.full_attention_interval == 0 else "linear_attention"
@@ -331,15 +336,32 @@ class Qwen35DecoderLayer(nn.Module):
             self.self_attn = Qwen35FullAttnMixer(cfg)
         self.post_attention_layernorm = Qwen35RMSNorm(cfg.hidden_size, eps=cfg.rms_norm_eps)
         self.mlp = Qwen35MLP(cfg)
+        self.lattice = HorizontalLatticeStream(cfg.hidden_size, cfg.lattice_dim) if cfg.use_lattice else None
+        if self.lattice is not None:
+            for film in (self.lattice.film_mixer, self.lattice.film_ffn):
+                nn.init.zeros_(film.weight)
+                nn.init.zeros_(film.bias)
 
-    def forward(self, x: torch.Tensor, pad_mask: Optional[torch.Tensor] = None) -> torch.Tensor:
+    def _apply(self, fn, recurse=True):
+        super()._apply(fn, recurse=recurse)
+        # SSOT lattice scan/modulation disables autocast and computes in FP32.
+        if self.lattice is not None:
+            self.lattice.float()
+        return self
+
+    def forward(self, x: torch.Tensor, pad_mask: Optional[torch.Tensor] = None, dt_norm=None) -> torch.Tensor:
+        r = self.lattice.compute_state(x, valid=pad_mask, dt_norm=dt_norm) if self.lattice is not None else None
         h = self.input_layernorm(x)
+        if self.lattice is not None:
+            h = self.lattice.modulate(h, r, "mixer")
         if self.linear_attn is not None:
             x = x + self.linear_attn(h, pad_mask=pad_mask)
         else:
             x = x + self.self_attn(h, pad_mask=pad_mask)
-        x = x + self.mlp(self.post_attention_layernorm(x))
-        return x
+        h = self.post_attention_layernorm(x)
+        if self.lattice is not None:
+            h = self.lattice.modulate(h, r, "ffn")
+        return x + self.mlp(h)
 
 
 class Qwen35CenterStack(nn.Module):
@@ -377,25 +399,36 @@ class Qwen35CenterStack(nn.Module):
                     idx = mask[row].nonzero(as_tuple=True)[0]
                     values = x[row:row + 1].new_zeros(x[row:row + 1].shape)
                     if idx.numel():
-                        h = self._run_layers(x[row:row + 1, idx], None)
+                        h = self._run_layers(x[row:row + 1, idx], None,
+                                             byte_pos[row:row + 1, idx] if byte_pos is not None else None, cum_ratio)
                         values = values.index_copy(1, idx, h)
                     rows.append(values)
                 return torch.cat(rows, dim=0), {}
-        return self._run_layers(x, mask), {}
+        return self._run_layers(x, mask, byte_pos, cum_ratio), {}
 
-    def _run_layers(self, x, mask):
+    def _run_layers(self, x, mask, byte_pos=None, cum_ratio=1.0):
+        dt_norm = None
+        if self.cfg.use_lattice:
+            dt_norm = torch.ones(x.shape[:2], device=x.device, dtype=torch.float32)
+            if byte_pos is not None:
+                if byte_pos.shape != x.shape[:2]:
+                    raise ValueError("byte_pos must have shape (batch, length)")
+                dt = torch.cat((dt_norm[:, :1], (byte_pos[:, 1:] - byte_pos[:, :-1]).float().clamp_min(1.0)), dim=1)
+                if mask is not None:
+                    dt = torch.where(mask, dt, torch.ones_like(dt))
+                dt_norm = torch.log1p(dt) / math.log1p(1.0 / max(cum_ratio, 1e-4))
         for layer in self.layers:
             if self.cfg.use_grad_checkpoint and self.training and torch.is_grad_enabled():
-                x = torch.utils.checkpoint.checkpoint(layer, x, mask, use_reentrant=False)
+                x = checkpoint(layer, x, mask, dt_norm, use_reentrant=False)
             else:
-                x = layer(x, pad_mask=mask)
+                x = layer(x, pad_mask=mask, dt_norm=dt_norm)
         return self.final_norm(x)
 
-    def freeze_backbone(self, freeze: bool = True, keep_gdn2_gamma_trainable: bool = True) -> Tuple[int, int]:
+    def freeze_backbone(self, freeze: bool = True, keep_gdn2_gamma_trainable: bool = True, keep_lattice_trainable: bool = True) -> Tuple[int, int]:
         """Freeze/unfreeze pretrained Qwen backbone while optionally keeping GDN-2 `delta_gamma` trainable."""
         n_frozen, n_train = 0, 0
         for name, p in self.named_parameters():
-            if keep_gdn2_gamma_trainable and "delta_gamma" in name:
+            if (keep_gdn2_gamma_trainable and "delta_gamma" in name) or (keep_lattice_trainable and ".lattice." in name):
                 p.requires_grad = True
             else:
                 p.requires_grad = not freeze
@@ -431,7 +464,7 @@ class Qwen35CenterStack(nn.Module):
                     if not k.startswith(dst_layer_prefix):
                         continue
                     rel = k[len(dst_layer_prefix):]
-                    if "delta_gamma" in rel:
+                    if "delta_gamma" in rel or rel.startswith("lattice."):
                         continue
                     src_key = src_layer_prefix + rel
                     if src_key not in src_sd:
