@@ -77,6 +77,65 @@ class LowRankGate(nn.Module):
         return self.up(self.down(x))
 
 
+def _gdn_wy(q_f, k_f, e_f, v_tilde, log_alpha, C, initial=None):
+    """Shared chunked WY recurrence, including a caller-owned initial state."""
+    B, L, H, K = q_f.shape
+    pad_len = (C - (L % C)) % C
+    if pad_len > 0:
+        q_f = F.pad(q_f, (0, 0, 0, 0, 0, pad_len))
+        k_f = F.pad(k_f, (0, 0, 0, 0, 0, pad_len))
+        e_f = F.pad(e_f, (0, 0, 0, 0, 0, pad_len))
+        v_tilde = F.pad(v_tilde, (0, 0, 0, 0, 0, pad_len))
+        log_alpha = F.pad(log_alpha, (0, 0, 0, 0, 0, pad_len))
+
+    L_pad = q_f.size(1)
+    num_chunks = L_pad // C
+
+    q_c = q_f.transpose(1, 2).view(B, H, num_chunks, C, K)
+    k_c = k_f.transpose(1, 2).view(B, H, num_chunks, C, K)
+    e_c = e_f.transpose(1, 2).view(B, H, num_chunks, C, K)
+    v_c = v_tilde.transpose(1, 2).view(B, H, num_chunks, C, K)
+
+    strict_lower = torch.tril(torch.ones(C, C, device=q_f.device, dtype=torch.bool), diagonal=-1)
+    causal_lower = torch.tril(torch.ones(C, C, device=q_f.device, dtype=torch.bool), diagonal=0)
+    eye = torch.eye(C, device=q_f.device, dtype=torch.float32)
+
+    la = log_alpha.transpose(1, 2).view(B, H, num_chunks, C, K)
+    g = la.cumsum(dim=-2)
+    g_anchor = -0.45 * C
+    exp_pos = (g - g_anchor).exp()
+    exp_neg = (g_anchor - g).exp()
+
+    e_pos = e_c * exp_pos
+    k_neg = k_c * exp_neg
+    q_pos = q_c * exp_pos
+
+    ek = torch.matmul(e_pos, k_neg.transpose(-1, -2))
+    A = eye + torch.where(strict_lower, ek, torch.zeros_like(ek))
+
+    U = torch.linalg.solve_triangular(A, v_c, upper=False, unitriangular=True)
+    W = torch.linalg.solve_triangular(A, e_c * g.exp(), upper=False, unitriangular=True)
+
+    qk_raw = torch.matmul(q_pos, k_neg.transpose(-1, -2))
+    qk = torch.where(causal_lower, qk_raw, torch.zeros_like(qk_raw))
+    q_scaled = q_c * g.exp()
+    g_end = g[..., -1:, :]
+    k_decay_end = k_c * (g_end - g).clamp(min=-30.0, max=0.0).exp()
+    chunk_decay = g_end.exp().transpose(-1, -2)
+
+    S = q_f.new_zeros(B, H, K, K) if initial is None else initial
+    outs = []
+    for c in range(num_chunks):
+        u_corr = U[:, :, c] - torch.matmul(W[:, :, c], S)
+        out_c = torch.matmul(q_scaled[:, :, c], S) + torch.matmul(qk[:, :, c], u_corr)
+        outs.append(out_c)
+        S = chunk_decay[:, :, c] * S + torch.matmul(k_decay_end[:, :, c].transpose(-1, -2), u_corr)
+
+    out = torch.cat(outs, dim=2)[:, :, :L, :]
+
+    return out, S
+
+
 class PurePyTorchGDN2(nn.Module):
     """Official Stable GDN-2 Chunk-wise WY (FP32 WY island, fixed-anchor strict causal)."""
 
@@ -181,58 +240,7 @@ class PurePyTorchGDN2(nn.Module):
                 v_tilde = v_tilde * vm
                 log_alpha = log_alpha * vm
 
-            pad_len = (C - (L % C)) % C
-            if pad_len > 0:
-                q_f = F.pad(q_f, (0, 0, 0, 0, 0, pad_len))
-                k_f = F.pad(k_f, (0, 0, 0, 0, 0, pad_len))
-                e_f = F.pad(e_f, (0, 0, 0, 0, 0, pad_len))
-                v_tilde = F.pad(v_tilde, (0, 0, 0, 0, 0, pad_len))
-                log_alpha = F.pad(log_alpha, (0, 0, 0, 0, 0, pad_len))
-
-            L_pad = q_f.size(1)
-            num_chunks = L_pad // C
-
-            q_c = q_f.transpose(1, 2).view(B, H, num_chunks, C, K)
-            k_c = k_f.transpose(1, 2).view(B, H, num_chunks, C, K)
-            e_c = e_f.transpose(1, 2).view(B, H, num_chunks, C, K)
-            v_c = v_tilde.transpose(1, 2).view(B, H, num_chunks, C, K)
-
-            strict_lower = torch.tril(torch.ones(C, C, device=x.device, dtype=torch.bool), diagonal=-1)
-            causal_lower = torch.tril(torch.ones(C, C, device=x.device, dtype=torch.bool), diagonal=0)
-            eye = torch.eye(C, device=x.device, dtype=torch.float32)
-
-            la = log_alpha.transpose(1, 2).view(B, H, num_chunks, C, K)
-            g = la.cumsum(dim=-2)
-            g_anchor = -0.45 * C
-            exp_pos = (g - g_anchor).exp()
-            exp_neg = (g_anchor - g).exp()
-
-            e_pos = e_c * exp_pos
-            k_neg = k_c * exp_neg
-            q_pos = q_c * exp_pos
-
-            ek = torch.matmul(e_pos, k_neg.transpose(-1, -2))
-            A = eye + torch.where(strict_lower, ek, torch.zeros_like(ek))
-
-            U = torch.linalg.solve_triangular(A, v_c, upper=False, unitriangular=True)
-            W = torch.linalg.solve_triangular(A, e_c * g.exp(), upper=False, unitriangular=True)
-
-            qk_raw = torch.matmul(q_pos, k_neg.transpose(-1, -2))
-            qk = torch.where(causal_lower, qk_raw, torch.zeros_like(qk_raw))
-            q_scaled = q_c * g.exp()
-            g_end = g[..., -1:, :]
-            k_decay_end = k_c * (g_end - g).clamp(min=-30.0, max=0.0).exp()
-            chunk_decay = g_end.exp().transpose(-1, -2)
-
-            S = torch.zeros(B, H, K, K, device=x.device, dtype=torch.float32)
-            outs = []
-            for c in range(num_chunks):
-                u_corr = U[:, :, c] - torch.matmul(W[:, :, c], S)
-                out_c = torch.matmul(q_scaled[:, :, c], S) + torch.matmul(qk[:, :, c], u_corr)
-                outs.append(out_c)
-                S = chunk_decay[:, :, c] * S + torch.matmul(k_decay_end[:, :, c].transpose(-1, -2), u_corr)
-
-            out = torch.cat(outs, dim=2)[:, :, :L, :]
+            out, _ = _gdn_wy(q_f, k_f, e_f, v_tilde, log_alpha, C)
 
         out = self.out_norm(out.to(orig_dtype)).transpose(1, 2).reshape(B, L, D)
         out = out * F.silu(self.out_gate(x))
@@ -1518,6 +1526,49 @@ class HNetStage(nn.Module):
         return h_dec, metrics
 
 
+def _utf8_advance(state: Tuple[int, int, int], token: int):
+    """RFC 3629 DFA: remaining continuations and next-byte interval, or invalid."""
+    need, lo, hi = state
+    if need:
+        return (need - 1, 0x80, 0xbf) if lo <= token <= hi else None
+    if 0 <= token <= 0x7f:
+        return (0, 0x80, 0xbf)
+    if 0xc2 <= token <= 0xdf:
+        return (1, 0x80, 0xbf)
+    if 0xe0 <= token <= 0xef:
+        return (2, 0xa0 if token == 0xe0 else 0x80, 0x9f if token == 0xed else 0xbf)
+    if 0xf0 <= token <= 0xf4:
+        return (3, 0x90 if token == 0xf0 else 0x80, 0x8f if token == 0xf4 else 0xbf)
+    return None
+
+
+def _sample_generation(logits, temperature, min_p, states, remaining):
+    scores = logits.float()
+    if states is not None:
+        # The tiny DFA is CPU metadata; only one mask transfer per generation step.
+        allowed = torch.zeros(scores.shape, dtype=torch.bool, device='cpu')
+        for row, (need, lo, hi) in enumerate(states):
+            if need:
+                allowed[row, lo:hi + 1] = True
+            else:
+                allowed[row, :0x80] = True
+                if remaining >= 2:
+                    allowed[row, 0xc2:0xe0] = True
+                if remaining >= 3:
+                    allowed[row, 0xe0:0xf0] = True
+                if remaining >= 4:
+                    allowed[row, 0xf0:0xf5] = True
+        scores = scores.masked_fill(~allowed.to(scores.device), -torch.inf)
+    if temperature <= 0.:
+        return scores.argmax(dim=-1, keepdim=True)
+    scores = scores / temperature
+    if min_p > 0.:
+        # softmax ratios equal exp(logit - max), avoiding a second normalization.
+        cutoff = scores.amax(dim=-1, keepdim=True) + math.log(min_p)
+        scores = scores.masked_fill(scores < cutoff, -torch.inf)
+    return torch.multinomial(F.softmax(scores, dim=-1), num_samples=1)
+
+
 @dataclass(frozen=True)
 class StreamingState:
     """Caller-owned per-row state; None/reset_mask begins a new document.
@@ -1534,12 +1585,14 @@ def _stream_conv(conv: nn.Conv1d, x: torch.Tensor, tail: Optional[torch.Tensor])
         tail = x.new_zeros(x.size(0), n, x.size(-1))
     history = torch.cat([tail, x], dim=1)
     out = F.conv1d(history.transpose(1, 2), conv.weight, conv.bias, groups=conv.groups).transpose(1, 2)
-    return F.silu(out), history[:, -n:] if n else history[:, :0]
+    tail = history[:, -n:] if n else history[:, :0]
+    # A tiny state must not retain the storage of a whole prefill segment.
+    return F.silu(out), tail.clone() if x.size(1) > 1 else tail
 
 
 def _stream_gdn(m: PurePyTorchGDN2, x: torch.Tensor, state: Optional[dict], v0=None):
     s = state or {}
-    B, _, D = x.shape
+    B, L, D = x.shape
     H, K = m.n_heads, m.head_dim
     q, k, v = m.qkv_proj(x).chunk(3, dim=-1)
     q, qt = _stream_conv(m.conv_q, q, s.get('q_tail'))
@@ -1547,37 +1600,44 @@ def _stream_gdn(m: PurePyTorchGDN2, x: torch.Tensor, state: Optional[dict], v0=N
     v, vt = _stream_conv(m.conv_v, v, s.get('v_tail'))
     d, e, w = m.decay_gate(x), m.erase_gate(x), m.write_gate(x)
     with torch.amp.autocast(device_type=x.device.type, enabled=False):
-        vr = v.float().view(B, 1, H, K)
+        vr = v.float().view(B, L, H, K)
         vf = vr
         if m.use_vres and v0 is not None:
             lam = torch.sigmoid(m.vres_logit.float()).view(1, 1, H, 1)
             vf = (1 - lam) * vr + lam * v0
-        qf = F.normalize(q.float().view(B, H, K), p=2, dim=-1, eps=1e-6) * K ** -.5
-        k0 = F.normalize(k.float().view(B, H, K), p=2, dim=-1, eps=1e-6)
+        qf = F.normalize(q.float().view(B, L, H, K), p=2, dim=-1, eps=1e-6) * K ** -.5
+        k0 = F.normalize(k.float().view(B, L, H, K), p=2, dim=-1, eps=1e-6)
         kf = k0
         if m.k_shift_mode != 'none':
-            previous = s.get('prev_key', torch.zeros_like(k0))
+            previous = s.get('prev_key', torch.zeros_like(k0[:, 0]))
+            kp = torch.cat([previous.unsqueeze(1), k0[:, :-1]], dim=1)
             half = H // 2
             if m.k_shift_mode == 'high_half':
-                kf = torch.cat([k0[:, :half], previous[:, half:]], dim=1)
+                kf = torch.cat([k0[:, :, :half], kp[:, :, half:]], dim=2)
             elif m.k_shift_mode == 'low_half':
-                kf = torch.cat([previous[:, :half], k0[:, half:]], dim=1)
-        alpha = F.logsigmoid(d.float()).clamp(min=-.9).exp().view(B, H, K)
-        erase = torch.sigmoid(e.float()).view(B, H, K)
-        write = torch.sigmoid(w.float()).view(B, H, K)
+                kf = torch.cat([kp[:, :, :half], k0[:, :, half:]], dim=2)
+        log_alpha = F.logsigmoid(d.float()).clamp(min=-.9).view(B, L, H, K)
+        erase = torch.sigmoid(e.float()).view(B, L, H, K)
+        write = torch.sigmoid(w.float()).view(B, L, H, K)
         if m.erasure_mode == 'symmetric':
             kf = erase.clamp(min=1e-8).sqrt() * kf
             ef = kf
         else:
             ef = erase * kf
-        old = s.get('S', x.new_zeros(B, H, K, K, dtype=torch.float32))
-        decayed = alpha.unsqueeze(-1) * old
-        residual = write * vf[:, 0] - torch.matmul(ef.unsqueeze(-2), decayed).squeeze(-2)
-        new = decayed + kf.unsqueeze(-1) * residual.unsqueeze(-2)
-        out = torch.matmul(qf.unsqueeze(-2), new).squeeze(-2)
-    out = m.out_norm(out.to(x.dtype)).reshape(B, 1, D)
+        old = s.get('S')
+        if L == 1:
+            # Decode avoids a triangular solve; projections/gates are shared.
+            if old is None:
+                old = x.new_zeros(B, H, K, K, dtype=torch.float32)
+            decayed = log_alpha[:, 0].exp().unsqueeze(-1) * old
+            residual = write[:, 0] * vf[:, 0] - torch.matmul(ef[:, 0].unsqueeze(-2), decayed).squeeze(-2)
+            new = decayed + kf[:, 0].unsqueeze(-1) * residual.unsqueeze(-2)
+            out = torch.matmul(qf[:, 0].unsqueeze(-2), new)
+        else:
+            out, new = _gdn_wy(qf, kf, ef, write * vf, log_alpha, m.chunk_size, old)
+    out = m.out_norm(out.to(x.dtype)).transpose(1, 2).reshape(B, L, D)
     out = m.out_proj(out * F.silu(m.out_gate(x)))
-    return out, vr, {'S': new, 'q_tail': qt, 'k_tail': kt, 'v_tail': vt, 'prev_key': k0}
+    return out, vr, {'S': new, 'q_tail': qt, 'k_tail': kt, 'v_tail': vt, 'prev_key': k0[:, -1].clone() if L > 1 else k0[:, -1]}
 
 
 def _stream_lattice(m: HorizontalLatticeStream, x: torch.Tensor, raw, dt_norm):
@@ -1589,56 +1649,61 @@ def _stream_lattice(m: HorizontalLatticeStream, x: torch.Tensor, raw, dt_norm):
             gamma = m.dt_gamma.float().clamp(0., 1.5).view(1, 1, -1)
             log_a = (log_a * dt_norm.unsqueeze(-1).pow(gamma)).clamp(min=-3.)
         a = log_a.exp().clamp(min=.05, max=.995)
-        previous = torch.zeros_like(u) if raw is None else raw
-        raw = a * previous + (1 - a) * u
-        return m.r_norm(raw), raw
+        b = (1 - a) * u
+        if raw is not None:
+            b = torch.cat([b[:, :1] + a[:, :1] * raw, b[:, 1:]], dim=1)
+        values = _parallel_affine_scan(a, b)
+        return m.r_norm(values), values[:, -1:].clone() if x.size(1) > 1 else values[:, -1:]
 
 
 def _stream_attention(m: CausalAttnBlock, xn: torch.Tensor, state: Optional[dict]):
     s = state or {}
-    B = xn.size(0)
+    B, L, D = xn.shape
     H, Hkv, Hd = m.n_heads, m.n_kv_heads, m.head_dim
     q, qt = _stream_conv(m.q_conv, m.q_proj(xn), s.get('q_tail'))
     offset = s.get('rope_offset', 0)
-    q = _apply_rope(m.q_norm(q.view(B, 1, H, Hd).transpose(1, 2)), offset)
-    key = _apply_rope(m.k_norm(m.k_proj(xn).view(B, 1, Hkv, Hd).transpose(1, 2)), offset)
-    value = m.v_proj(xn).view(B, 1, Hkv, Hd).transpose(1, 2)
+    q = _apply_rope(m.q_norm(q.view(B, L, H, Hd).transpose(1, 2)), offset)
+    key = _apply_rope(m.k_norm(m.k_proj(xn).view(B, L, Hkv, Hd).transpose(1, 2)), offset)
+    value = m.v_proj(xn).view(B, L, Hkv, Hd).transpose(1, 2)
     past_k = s.get('k', key[:, :, :0])
     past_v = s.get('v', value[:, :, :0])
     all_k = torch.cat([past_k, key], dim=2)
     if m.v_mode == 'none':
-        read_k = all_k
-        read_v = torch.cat([past_v, value], dim=2)
+        finalized = torch.cat([past_v, value], dim=2)
     else:
-        read_k = past_k
-        if 'pending_v' in s:
-            finalized = value
-            if m.v_mode == 'vblend':
-                lam = torch.sigmoid(m.v_blend_logit.float()).to(value.dtype)
-                finalized = (1 - lam) * s['pending_v'] + lam * value
-            read_v = torch.cat([past_v, finalized], dim=2)
-        else:
-            read_v = past_v
+        # The previous pending V becomes final only after the new raw V arrives.
+        raw = torch.cat([s['pending_v'], value], dim=2) if 'pending_v' in s else value
+        new_v = raw[:, :, 1:]
+        if m.v_mode == 'vblend':
+            lam = torch.sigmoid(m.v_blend_logit.float()).to(value.dtype)
+            new_v = (1 - lam) * raw[:, :, :-1] + lam * new_v
+        finalized = torch.cat([past_v, new_v], dim=2)
+    # The last V is not readable in shift/blend mode; a masked zero is harmless.
+    read_v = finalized if m.v_mode == 'none' else torch.cat([finalized, torch.zeros_like(value[:, :, :1])], dim=2)
+    rk, rv = all_k, read_v
     if m.n_sinks:
-        rk = torch.cat([m.sink_k.expand(B, -1, -1, -1).to(key.dtype), read_k], dim=2)
-        rv = torch.cat([m.sink_v.expand(B, -1, -1, -1).to(value.dtype), read_v], dim=2)
-    else:
-        rk, rv = read_k, read_v
+        rk = torch.cat([m.sink_k.expand(B, -1, -1, -1).to(key.dtype), rk], dim=2)
+        rv = torch.cat([m.sink_v.expand(B, -1, -1, -1).to(value.dtype), rv], dim=2)
     if Hkv != H:
         rk = rk.repeat_interleave(H // Hkv, dim=1)
         rv = rv.repeat_interleave(H // Hkv, dim=1)
-    attended = F.scaled_dot_product_attention(q, rk, rv, dropout_p=0.) if rk.size(2) else torch.zeros_like(q)
+    qp = torch.arange(offset, offset + L, device=xn.device)
+    kp = torch.arange(offset + L, device=xn.device)
+    allowed = kp[None, :] <= qp[:, None] if m.v_mode == 'none' else kp[None, :] < qp[:, None]
+    if m.n_sinks:
+        allowed = torch.cat([torch.ones(L, m.n_sinks, dtype=torch.bool, device=xn.device), allowed], dim=1)
+    attended = F.scaled_dot_product_attention(q, rk, rv, attn_mask=allowed, dropout_p=0.)
     if m.out_gate is not None:
         g = torch.sigmoid(m.out_gate(xn).float()).to(attended.dtype)
         if m.gate_mode == 'head':
-            attended = (attended.transpose(1, 2) * g.unsqueeze(-1)).reshape(B, 1, -1)
+            attended = (attended.transpose(1, 2) * g.unsqueeze(-1)).reshape(B, L, D)
         else:
-            attended = attended.transpose(1, 2).reshape(B, 1, -1) * g
+            attended = attended.transpose(1, 2).reshape(B, L, D) * g
     else:
-        attended = attended.transpose(1, 2).reshape(B, 1, -1)
-    new = {'k': all_k, 'v': read_v, 'q_tail': qt, 'rope_offset': offset + 1}
+        attended = attended.transpose(1, 2).reshape(B, L, D)
+    new = {'k': all_k, 'v': finalized, 'q_tail': qt, 'rope_offset': offset + L}
     if m.v_mode != 'none':
-        new['pending_v'] = value
+        new['pending_v'] = value[:, :, -1:].clone() if L > 1 else value[:, :, -1:]
     return m.o_proj(attended), new
 
 
@@ -1680,13 +1745,15 @@ def _stream_stack(x, blocks, attnres, states):
 def _stream_center(m: CentralHybridLM, x, state, byte_pos, cum_ratio):
     s = state or {}
     valid = torch.ones(x.shape[:2], dtype=torch.bool, device=x.device)
-    dt = 1 if 'last_byte_pos' not in s else max(1, byte_pos - s['last_byte_pos'])
-    dt_norm = x.new_full(x.shape[:2], math.log1p(dt) / math.log1p(1 / max(cum_ratio, 1e-4)), dtype=torch.float32)
+    positions = torch.as_tensor(byte_pos, device=x.device, dtype=torch.long).reshape(1, -1)
+    previous = positions[:, :1] - 1 if 'last_byte_pos' not in s else positions.new_full((1, 1), s['last_byte_pos'])
+    dt = (positions - torch.cat([previous, positions[:, :-1]], dim=1)).float().clamp_min(1.)
+    dt_norm = torch.log1p(dt) / math.log1p(1 / max(cum_ratio, 1e-4))
     states, new, v0, history = s.get('blocks'), [], None, [x]
     if m.ldm is not None:
         slots = m.spec.ldm_slots
         M = x.new_zeros(*x.shape, slots, dtype=torch.float32)
-        P = torch.eye(slots, device=x.device).view(1, 1, slots, slots).expand(x.size(0), 1, slots, slots).clone()
+        P = torch.eye(slots, device=x.device).view(1, 1, slots, slots).expand(x.size(0), x.size(1), slots, slots).clone()
     for i, (sym, block) in enumerate(zip(m.symbols, m.blocks)):
         lat = m.lattice[i] if m.lattice is not None else None
         if m.ldm is not None:
@@ -1704,81 +1771,87 @@ def _stream_center(m: CentralHybridLM, x, state, byte_pos, cum_ratio):
         else:
             history.append(out)
         new.append(bs)
-    return m.out_norm(x if m.ldm is not None else history[-1]), {'blocks': tuple(new), 'last_byte_pos': byte_pos, 'count': s.get('count', 0) + 1}
+    return m.out_norm(x if m.ldm is not None else history[-1]), {'blocks': tuple(new), 'last_byte_pos': int(positions[0, -1]), 'count': s.get('count', 0) + x.size(1)}
 
 
 def _stream_stage(m: HNetStage, x, state, observed_id, byte_pos, cum_ratio, replay, trace, row):
     s = state or {}
-    valid = torch.ones(x.shape[:2], dtype=torch.bool, device=x.device)
+    L = x.size(1)
+    positions = torch.as_tensor(byte_pos, device=x.device, dtype=torch.long).reshape(1, L)
+    ids = None if observed_id is None else torch.as_tensor(observed_id, device=x.device, dtype=torch.long).reshape(1, L)
     h, enc = _stream_stack(x, m.encoder, m.enc_attnres, s.get('encoder'))
     h = m.enc_norm(h)
     router = m.router
-    q, k = F.normalize(router.q_proj(h).float(), dim=-1), F.normalize(router.k_proj(h).float(), dim=-1)
-    previous = s.get('router_key', k)
+    q, k = F.normalize(router.q_proj(h).float(), dim=-1, eps=1e-6), F.normalize(router.k_proj(h).float(), dim=-1, eps=1e-6)
+    previous = torch.cat([s.get('router_key', k[:, :1]), k[:, :-1]], dim=1)
     dissim = .5 * (1 - (q * previous).sum(-1))
     logit = router.cos_scale.float() * (dissim - .5) + router.hint_proj(h).float().squeeze(-1)
     tail = s.get('byte_tail', ())
     last_start_byte = s.get('last_start_byte')
-    if observed_id is not None:
+    if ids is not None:
         if router.script_prior is not None:
-            script_ctx = torch.tensor(
-                [(observed_id,) if last_start_byte is None else (last_start_byte, observed_id)],
-                device=x.device,
-                dtype=torch.long,
-            )
-            logit = logit + router.script_prior(script_ctx)[:, -1:]
+            prefix = ids[:, :0] if last_start_byte is None else ids.new_tensor([[last_start_byte]])
+            logit = logit + router.script_prior(torch.cat([prefix, ids], dim=1))[:, -L:]
         if router.engram_prior is not None:
-            context = torch.tensor([tail + (observed_id,)], device=x.device, dtype=torch.long)
-            logit = logit + router.engram_prior(context)[:, -1:]
+            context = torch.cat([ids.new_tensor([tail]), ids], dim=1)
+            logit = logit + router.engram_prior(context)[:, -L:]
     p = torch.sigmoid(softcap(logit, router.logit_cap))
     count = s.get('count', 0)
     if count == 0:
-        p = torch.ones_like(p)
-    if router.use_utf8_guard and observed_id is not None and 0x80 <= observed_id < 0xc0:
-        p = p * 0
-    natural = bool((p >= .5).item())
-    chosen = natural if replay is None or m.level_idx not in replay else bool(replay[m.level_idx][row, count].item())
-    b = p + (p.new_tensor(float(chosen)) - p).detach()
+        p = torch.cat([torch.ones_like(p[:, :1]), p[:, 1:]], dim=1)
+    if router.use_utf8_guard and ids is not None:
+        continuation = (ids >= 0x80) & (ids < 0xc0)
+        if count == 0:
+            continuation = torch.cat([torch.zeros_like(continuation[:, :1]), continuation[:, 1:]], dim=1)
+        p = p.masked_fill(continuation, 0.)
+    natural = p >= .5
+    chosen = natural if replay is None or m.level_idx not in replay else replay[m.level_idx][row:row + 1, count:count + L].bool()
+    b = p + (chosen.to(p.dtype) - p).detach()
     if trace is not None:
-        trace.append({'row': row, 'level': m.level_idx, 'index': count, 'byte_pos': byte_pos, 'p': float(p.detach()), 'natural': natural, 'chosen': chosen})
+        for index, (pos, prob, nat, choice) in enumerate(zip(positions[0].tolist(), p[0].detach().tolist(), natural[0].tolist(), chosen[0].tolist())):
+            trace.append({'row': row, 'level': m.level_idx, 'index': count + index, 'byte_pos': pos, 'p': prob, 'natural': nat, 'chosen': choice})
     z = m.bottleneck_norm(m.bottleneck_lift(m.up_proj(h)))
+    selected = chosen[0].nonzero(as_tuple=True)[0]
     inner_state = s.get('inner')
     last_selected = s.get('last_selected_byte_pos')
-    if chosen:
-        zi, inner_state = _stream_body(m.inner, z, inner_state, None, byte_pos, cum_ratio * m.spec.target_ratio, replay, trace, row)
-        down_in = zi
-        last_selected = byte_pos
-    else:
-        down_in = z
+    down_in = z
+    if selected.numel():
+        zi, inner_state = _stream_body(m.inner, z[:, selected], inner_state, None, positions[:, selected], cum_ratio * m.spec.target_ratio, replay, trace, row)
+        down_in = z.index_copy(1, selected, zi)
+        last_selected = int(positions[0, selected[-1]])
     zd = m.down_proj(down_in)
     with torch.amp.autocast(device_type=x.device.type, enabled=False):
-        refresh = torch.sigmoid(m.dechunk.refresh_logit.float()).view(1, -1, 1)
-        value = zd.float().view(1, m.dechunk.n_heads, -1)
-        if 'dechunk' not in s:
-            ds = value
+        refresh = torch.sigmoid(m.dechunk.refresh_logit.float()).view(1, 1, -1, 1)
+        value = zd.float().view(1, L, m.dechunk.n_heads, -1)
+        gate = b.float().view(1, L, 1, 1) * refresh
+        a, add = 1 - gate, gate * value
+        if 'dechunk' in s:
+            add = torch.cat([add[:, :1] + a[:, :1] * s['dechunk'].unsqueeze(1), add[:, 1:]], dim=1)
         else:
-            gate = b.float().view(1, 1, 1) * refresh
-            ds = (1 - gate) * s['dechunk'] + gate * value
-    hd = ds.reshape_as(zd).to(zd.dtype)
+            a = torch.cat([torch.zeros_like(a[:, :1]), a[:, 1:]], dim=1)
+            add = torch.cat([value[:, :1], add[:, 1:]], dim=1)
+        values = _parallel_affine_scan(a, add)
+    hd = values.reshape_as(zd).to(zd.dtype)
     if m.spec.skip_scale > 0:
         hd = hd + m.spec.skip_scale * m.skip_proj(m.skip_dropout(h))
     hd, dec = _stream_stack(hd, m.decoder, m.dec_attnres, s.get('decoder'))
-    need = s.get('utf8_remaining', 0)
-    script = s.get('previous_script')
-    if observed_id is not None:
-        tail = (tail + (observed_id,))[-4:]
-        if 0xc2 <= observed_id < 0xe0: need = 1
-        elif 0xe0 <= observed_id < 0xf0: need = 2
-        elif 0xf0 <= observed_id < 0xf5: need = 3
-        elif 0x80 <= observed_id < 0xc0: need = max(0, need - 1)
-        else: need = 0
-        if router.script_prior is not None:
-            cur_scr = int(router.script_prior.script_lut[observed_id])
-            if last_start_byte is None or (cur_scr != 9 and observed_id != router.script_prior.mask_id):
-                last_start_byte = observed_id
-            if not 0x80 <= observed_id < 0xc0:
-                script = cur_scr
-    new = {'encoder': enc, 'decoder': dec, 'router_key': k, 'byte_tail': tail, 'last_start_byte': last_start_byte, 'previous_script': script, 'utf8_remaining': need, 'is_doc_start': False, 'dechunk': ds, 'inner': inner_state, 'count': count + 1, 'last_selected_byte_pos': last_selected}
+    need, script = s.get('utf8_remaining', 0), s.get('previous_script')
+    if ids is not None:
+        observed = ids[0].tolist()
+        tail = (tail + tuple(observed))[-4:]
+        scripts = router.script_prior.script_lut[ids][0].tolist() if router.script_prior is not None else [None] * L
+        for token, cur_scr in zip(observed, scripts):
+            if 0xc2 <= token < 0xe0: need = 1
+            elif 0xe0 <= token < 0xf0: need = 2
+            elif 0xf0 <= token < 0xf5: need = 3
+            elif 0x80 <= token < 0xc0: need = max(0, need - 1)
+            else: need = 0
+            if cur_scr is not None:
+                if last_start_byte is None or (cur_scr != 9 and token != router.script_prior.mask_id):
+                    last_start_byte = token
+                if not 0x80 <= token < 0xc0:
+                    script = cur_scr
+    new = {'encoder': enc, 'decoder': dec, 'router_key': k[:, -1:].clone() if L > 1 else k[:, -1:], 'byte_tail': tail, 'last_start_byte': last_start_byte, 'previous_script': script, 'utf8_remaining': need, 'is_doc_start': False, 'dechunk': values[:, -1].clone() if L > 1 else values[:, -1], 'inner': inner_state, 'count': count + L, 'last_selected_byte_pos': last_selected}
     return m.dec_norm(hd), new
 
 
@@ -1836,7 +1909,7 @@ class HierarchicalHNetLM(nn.Module):
         if use_cache or cache is not None:
             if target_ids is not None and compute_aux:
                 raise ValueError('cached targets require compute_aux=False; use cache-free forward for auxiliary losses')
-            return self.forward_stream(input_ids, cache, valid_mask=valid_mask, reset_mask=reset_mask,
+            return self.prefill(input_ids, cache, valid_mask=valid_mask, reset_mask=reset_mask,
                 boundary_replay=boundary_replay, return_trace=return_trace, target_ids=target_ids, last_token_only=last_token_only)
         if valid_mask is not None or reset_mask is not None or boundary_replay is not None or return_trace:
             raise ValueError('streaming controls require use_cache=True or a cache')
@@ -1889,11 +1962,12 @@ class HierarchicalHNetLM(nn.Module):
             })
         return out
 
-    def forward_stream(
+    def _forward_stream(
         self, input_ids: torch.Tensor, cache: Optional[StreamingState] = None,
         *, valid_mask: Optional[torch.Tensor] = None, reset_mask: Optional[torch.Tensor] = None,
         boundary_replay: Optional[Dict[int, torch.Tensor]] = None, return_trace: bool = False,
         target_ids: Optional[torch.Tensor] = None, last_token_only: bool = False,
+        bulk: bool = False,
     ) -> Dict[str, torch.Tensor]:
         """Consume new bytes only; caches contain full KV history, not a bounded memory.
 
@@ -1924,17 +1998,27 @@ class HierarchicalHNetLM(nn.Module):
                 previous = None
             body_state = previous['body'] if previous is not None else None
             offset = previous['byte_offset'] if previous is not None else 0
-            values = []
-            for col in range(L):
-                if not bool(valid_mask[row, col]):
-                    values.append(self.embed.weight.new_zeros(1, 1, self.lm_head.in_features))
-                    continue
-                token = input_ids[row:row + 1, col:col + 1]
-                x = self.embed(token)
-                out, body_state = _stream_body(self.body, x, body_state, int(token.item()), offset, 1., boundary_replay, trace, row)
-                values.append(out)
-                offset += 1
-            outputs.append(torch.cat(values, dim=1) if values else self.embed.weight.new_zeros(1, 0, self.lm_head.in_features))
+            if bulk:
+                cols = valid_mask[row].nonzero(as_tuple=True)[0]
+                values = self.embed.weight.new_zeros(1, L, self.lm_head.in_features)
+                if cols.numel():
+                    token = input_ids[row:row + 1, cols]
+                    positions = torch.arange(offset, offset + cols.numel(), device=input_ids.device).unsqueeze(0)
+                    out, body_state = _stream_body(self.body, self.embed(token), body_state, token if isinstance(self.body, HNetStage) else None, positions, 1., boundary_replay, trace, row)
+                    values = values.index_copy(1, cols, out.to(values.dtype))
+                    offset += cols.numel()
+                outputs.append(values)
+            else:
+                values = []
+                for col in range(L):
+                    if not bool(valid_mask[row, col]):
+                        values.append(self.embed.weight.new_zeros(1, 1, self.lm_head.in_features))
+                        continue
+                    token = input_ids[row:row + 1, col:col + 1]
+                    out, body_state = _stream_body(self.body, self.embed(token), body_state, int(token.item()), offset, 1., boundary_replay, trace, row)
+                    values.append(out)
+                    offset += 1
+                outputs.append(torch.cat(values, dim=1) if values else self.embed.weight.new_zeros(1, 0, self.lm_head.in_features))
             rows.append({'body': body_state, 'byte_offset': offset} if offset else None)
         h = torch.cat(outputs, dim=0)
         logits = self.lm_head(h[:, -1:] if last_token_only else h)
@@ -1942,15 +2026,32 @@ class HierarchicalHNetLM(nn.Module):
             logits = softcap(logits, self.cfg.lm_softcap)
         result = {'logits': logits, 'cache': StreamingState(tuple(rows))}
         if trace is not None:
+            if bulk:
+                trace.sort(key=lambda event: (event['row'], event['byte_pos'], event['level']))
             result['stream_trace'] = trace
         if target_ids is not None:
             loss = F.cross_entropy(logits[valid_mask], target_ids[valid_mask]) if valid_mask.any() else logits.sum() * 0
             result.update(loss=loss, lm_loss=loss)
         return result
 
-    def prefill(self, input_ids: torch.Tensor, **kwargs):
-        """Start a new stream. Event-wise prefill prioritizes state equivalence."""
-        return self.forward_stream(input_ids, **kwargs)
+    def forward_stream(
+        self, input_ids: torch.Tensor, cache: Optional[StreamingState] = None,
+        *, valid_mask: Optional[torch.Tensor] = None, reset_mask: Optional[torch.Tensor] = None,
+        boundary_replay: Optional[Dict[int, torch.Tensor]] = None, return_trace: bool = False,
+        target_ids: Optional[torch.Tensor] = None, last_token_only: bool = False,
+    ) -> Dict[str, torch.Tensor]:
+        """Serial event reference; step and bulk prefill share the same kernels."""
+        return self._forward_stream(input_ids, cache, valid_mask=valid_mask, reset_mask=reset_mask,
+                                    boundary_replay=boundary_replay, return_trace=return_trace,
+                                    target_ids=target_ids, last_token_only=last_token_only)
+
+    def prefill(self, input_ids: torch.Tensor, cache: Optional[StreamingState] = None, **kwargs):
+        """Consume a fresh or continuation segment in bulk, compacting valid rows.
+
+        Native GDN/attention/lattice math runs on whole segments; no past prefix
+        is replayed. A row with zero selected inner events leaves that cache intact.
+        """
+        return self._forward_stream(input_ids, cache, bulk=True, **kwargs)
 
     def step(self, input_ids: torch.Tensor, cache: StreamingState, **kwargs):
         if input_ids.ndim != 2 or input_ids.size(1) != 1:
@@ -1958,22 +2059,47 @@ class HierarchicalHNetLM(nn.Module):
         return self.forward_stream(input_ids, cache, **kwargs)
 
     @torch.inference_mode()
-    def generate(self, prompt_ids: torch.Tensor, max_new_tokens: int = 32, temperature: float = 0.8, *, use_cache: bool = False) -> torch.Tensor:
+    def generate(
+        self, prompt_ids: torch.Tensor, max_new_tokens: int = 32,
+        temperature: float = 0.8, *, use_cache: bool = False,
+        utf8_safe: bool = True, min_p: float = 0.0,
+    ) -> torch.Tensor:
+        """Generate bytes; UTF-8 safety and min-p apply only to sampling.
+
+        A valid incomplete prompt is completed if the budget permits. Invalid
+        prompt transitions reset the DFA (a valid new lead is reprocessed).
+        An incomplete tail exceeding the budget also resets it. Prompt IDs are
+        preserved; an already invalid/truncated prompt is not repaired. BOS and
+        MASK reset prompt parsing and are never emitted in utf8_safe mode.
+        """
+        if prompt_ids.ndim != 2 or not prompt_ids.size(0) or not prompt_ids.size(1):
+            raise ValueError('generation needs a nonempty batch of prompts')
+        if not isinstance(max_new_tokens, int) or max_new_tokens < 0:
+            raise ValueError('max_new_tokens must be a nonnegative integer')
+        if not math.isfinite(temperature) or not 0.0 <= min_p <= 1.0:
+            raise ValueError('temperature must be finite and min_p must be in [0, 1]')
         was_training = self.training
         try:
             self.eval()
-            if prompt_ids.ndim != 2 or not prompt_ids.size(1):
-                raise ValueError('generation needs a nonempty prompt')
             ids = prompt_ids.clone()
+            states = None
+            if utf8_safe:
+                states = []
+                for row in ids.tolist():
+                    state = (0, 0x80, 0xbf)
+                    for token in row:
+                        next_state = _utf8_advance(state, token)
+                        if next_state is None:
+                            next_state = _utf8_advance((0, 0x80, 0xbf), token)
+                        state = next_state if next_state is not None else (0, 0x80, 0xbf)
+                    states.append(state if state[0] <= max_new_tokens else (0, 0x80, 0xbf))
             cached = self.prefill(ids, last_token_only=True) if use_cache and max_new_tokens > 0 else None
             for i in range(max_new_tokens):
                 logits = (cached if use_cache else self(ids, compute_aux=False, last_token_only=True))['logits'][:, -1]
-                if temperature <= 0.:
-                    nxt = logits.argmax(dim=-1, keepdim=True)
-                else:
-                    probs = F.softmax(logits.float() / temperature, dim=-1)
-                    nxt = torch.multinomial(probs, num_samples=1)
+                nxt = _sample_generation(logits, temperature, min_p, states, max_new_tokens - i)
                 ids = torch.cat([ids, nxt], dim=1)
+                if states is not None:
+                    states = [_utf8_advance(state, token) for state, token in zip(states, nxt.flatten().tolist())]
                 if use_cache and i + 1 < max_new_tokens:
                     cached = self.step(nxt, cached['cache'], last_token_only=True)
             return ids
@@ -2494,6 +2620,120 @@ def _verify_padding_independence(model: HierarchicalHNetLM, device: torch.device
     return max(diff_out, diff_rat, diff_rl)
 
 
+def _test_decode_prefill(device):
+    """Regression intent: invalid UTF8, missing anchors and serial-only prefill."""
+    import copy
+    # RFC3629 edge transitions, including overlong/surrogate/out-of-range forms.
+    valid_text = [b'A', bytes([0xc2, 0x80]), bytes([0xdf, 0xbf]), bytes([0xe0, 0xa0, 0x80]),
+                  bytes([0xed, 0x9f, 0xbf]), bytes([0xf0, 0x90, 0x80, 0x80]), bytes([0xf4, 0x8f, 0xbf, 0xbf])]
+    invalid_text = [bytes([0x80]), bytes([0xc0, 0x80]), bytes([0xc1, 0xbf]), bytes([0xe0, 0x9f, 0x80]),
+                    bytes([0xed, 0xa0, 0x80]), bytes([0xf0, 0x8f, 0xbf, 0xbf]), bytes([0xf4, 0x90, 0x80, 0x80]), bytes([0xf5])]
+    for text in valid_text + invalid_text:
+        state = (0, 0x80, 0xbf)
+        for token in text:
+            state = _utf8_advance(state, token) if state is not None else None
+        assert (state is not None and state[0] == 0) == (text in valid_text), text
+    assert _utf8_advance((0, 0x80, 0xbf), 256) is None
+    assert _utf8_advance((0, 0x80, 0xbf), 257) is None
+    # Mask -> temperature -> min-p: an illegal top logit must never reappear.
+    logits = torch.full((2, 258), -50., device=device)
+    logits[:, 0x80] = 100.; logits[:, 0xf4] = 90.; logits[:, 65] = 10.; logits[:, 66] = 0.
+    states = [(0, 0x80, 0xbf), (2, 0xa0, 0xbf)]
+    draws = [_sample_generation(logits, .8, .05, states, 1) for _ in range(4)]
+    assert all(int(x[0]) == 65 and 0xa0 <= int(x[1]) <= 0xbf for x in draws)
+    # Public generation policy: exact budget, incomplete prompt completion/reset,
+    # B>1 DFA states, and train-mode restoration. Fixed logits isolate the sampler.
+    torch.manual_seed(42)
+    model = HierarchicalHNetLM(copy.deepcopy(PRESETS['2L_dev'])).to(device).eval()
+    original_forward = model.forward
+    forced = torch.arange(258, device=device, dtype=torch.float32).view(1, 1, -1)
+    model.forward = lambda ids, **kwargs: {'logits': forced.expand(ids.size(0), -1, -1)}
+    for budget in (1, 2, 3, 4, 5):
+        prompt = torch.tensor([[256, 65], [256, 0xe0]], device=device)
+        result = model.generate(prompt, budget, 0.)
+        bytes(result[0, 1:].tolist()).decode('utf-8', errors='strict')
+        if budget >= 2:
+            bytes(result[1, 1:].tolist()).decode('utf-8', errors='strict')
+        else:
+            bytes(result[1, 2:].tolist()).decode('utf-8', errors='strict')
+        assert result.size(1) == prompt.size(1) + budget
+    broken = torch.tensor([[256, 0x80], [257, 0xf5]], device=device)
+    fixed_suffix = model.generate(broken, 4, .8, min_p=.05)
+    for row in fixed_suffix[:, 2:].tolist():
+        bytes(row).decode('utf-8', errors='strict')
+    model.train(); model.generate(torch.tensor([[256]], device=device), 0)
+    assert model.training
+    model.forward = original_forward
+    del model
+    # Parity/state threading on native N-level models. These tolerances address
+    # FP32 association, not changed routing; print the original 1e-5 gate too.
+    for key in ('2L_dev', '3L_dev'):
+        torch.manual_seed(42)
+        model = HierarchicalHNetLM(copy.deepcopy(PRESETS[key])).to(device).eval()
+        malformed = [[256, 65] + [0x80] * 6 + [66, 67, 32, 68],
+                     [257] * 6 + [0x80, 65, 257, 257, 66, 32],
+                     [0x80] * 6 + [65, 257, 257, 257, 66, 32]]
+        observed_errors = []
+        with torch.no_grad():
+            for data in malformed:
+                ids = torch.tensor([data, data], device=device)
+                ids[1, -3:] = 257
+                valid = torch.ones_like(ids, dtype=torch.bool); valid[1, -3:] = False
+                full = model(ids, compute_aux=False)['logits']
+                bulk = model.prefill(ids, valid_mask=valid)
+                serial = model.forward_stream(ids, valid_mask=valid)
+                pre = model.prefill(ids[:, :5], valid_mask=valid[:, :5])
+                suffix = model.prefill(ids[:, 5:], pre['cache'], valid_mask=valid[:, 5:])
+                cache, parts = pre['cache'], [pre['logits']]
+                for col in range(5, ids.size(1)):
+                    step = model.step(ids[:, col:col + 1], cache, valid_mask=valid[:, col:col + 1])
+                    parts.append(step['logits']); cache = step['cache']
+                variants = [bulk['logits'], serial['logits'], torch.cat([pre['logits'], suffix['logits']], 1), torch.cat(parts, 1)]
+                for output in variants:
+                    diff = float((full[valid].float() - output[valid].float()).abs().max())
+                    observed_errors.append(diff)
+                    torch.testing.assert_close(full[valid].float(), output[valid].float(), atol=3e-5, rtol=1e-5)
+                # Padding consumes no state, and reset starts a fresh document.
+                blank = model.prefill(ids[:, :2], bulk['cache'], valid_mask=torch.zeros_like(valid[:, :2]))
+                assert blank['cache'].rows[0]['body'] is bulk['cache'].rows[0]['body']
+                reset = model.prefill(ids[:, :3], bulk['cache'], reset_mask=torch.ones(2, device=device, dtype=torch.bool))
+                fresh = model.prefill(ids[:, :3])
+                torch.testing.assert_close(reset['logits'], fresh['logits'], atol=0, rtol=0)
+                # Segment with no inner events must preserve the inner cache.
+                no_events = {0: torch.zeros(2, 64, device=device, dtype=torch.bool)}
+                empty = model.prefill(ids[:, :2], pre['cache'], boundary_replay=no_events)
+                assert empty['cache'].rows[0]['body']['inner'] is pre['cache'].rows[0]['body']['inner']
+                for safe in (False, True):
+                    prompt = ids[:1, :3]
+                    a = model.generate(prompt, 4, 0., use_cache=False, utf8_safe=safe)
+                    b = model.generate(prompt, 4, 0., use_cache=True, utf8_safe=safe)
+                    assert torch.equal(a, b), (key, safe, 'greedy cache mismatch')
+            # Ensure the public prefill runs multi-token projections, not serial replay.
+            lengths = []
+            hook = model.body.encoder[0].gdn.qkv_proj.register_forward_pre_hook(lambda _, args: lengths.append(args[0].size(1)))
+            model.prefill(torch.tensor([[256, 65, 66, 67]], device=device)); hook.remove()
+            assert max(lengths) > 1
+        # AMP output scatter must accept fp16 block outputs. This caught a
+        # Float/Half index_copy failure during the first real-checkpoint warmup.
+        if device.type == 'cuda':
+            with torch.no_grad(), torch.autocast('cuda', dtype=torch.float16):
+                amp = model.prefill(ids, valid_mask=valid)
+                assert torch.isfinite(amp['logits']).all()
+        # Match DynamicChunkRouter's epsilon, including tiny learned projections.
+        with torch.no_grad():
+            router = model.body.router
+            router.q_proj.weight.mul_(1e-9)
+            router.k_proj.weight.copy_(router.q_proj.weight)
+            router.hint_proj.weight.zero_(); router.hint_proj.bias.fill_(.2)
+            tiny_ids = torch.tensor([[256] + [65] * 11], device=device)
+            full_tiny = model(tiny_ids, compute_aux=False)['logits']
+            bulk_tiny = model.prefill(tiny_ids)['logits']
+            torch.testing.assert_close(full_tiny, bulk_tiny, atol=3e-5, rtol=1e-5)
+        max_diff = max(observed_errors)
+        print(f'[decode/prefill {key}] max_abs_diff={max_diff:.9g}; original_1e-5_gate={max_diff < 1e-5}; malformed/pad/reset/empty/greedy OK')
+        del model
+
+
 def run_self_tests() -> None:
     print("=== [1] Auto-Assembly Preset Parameter Tables (meta device) ===")
     for key in ("2L_65M", "2L_110M", "2L_150M", "3L_150M_384", "3L_160M_512"):
@@ -2617,6 +2857,7 @@ def run_self_tests() -> None:
     assert c_l < 1e-5 and len(gn_l) == 0 and len(gb_l) == 0, f"LDM check failed: c={c_l}, gn={gn_l[:3]}, gb={gb_l[:3]}"
     print(f"[LDM 2L_dev] loss={out_l['loss'].item():.4f} | causal={c_l:.1e} | grad_none=0 grad_bad=0 | OK")
 
+    _test_decode_prefill(device)
     print("\nALL SELF-TESTS PASSED!")
 
 

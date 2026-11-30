@@ -15,6 +15,8 @@ Pure-PyTorch **N-level hierarchical UTF-8 byte-level language model** (tokenizer
   - **Central Hybrid LM (`GGGA×2`)**: GQA `CausalAttnBlock` with `v_mode="vblend"`, `gate_mode="elem"` (Gated Attention), Q-Conv, QK-Norm, KV Sinks, **Center-only** `HorizontalLatticeStream` (`d=64`, Continuous-Time Liquid $\Delta t$ via causal `byte_pos`), and `DepthAttnRes` (D4) / `LDM` memory switch.
   - **Joint Weight Programming (`WP v7`)**: 100% plastic (0 frozen params) byte/Haar anchors + row-energy-preserving orthogonalization across all `rows <= cols` projections.
   - **Optimizer & Schedule**: Pure-PyTorch **`NorMuon + Momentum Warmup (0.85→0.95) + Cautious Weight Decay + WSD`** (with `cosine` toggle and FP16 `GradScaler` support).
+  - **N-Level Streaming Cache & Bulk Prefill (`StreamingState`, `prefill`, `step`)**: Zero-new-parameter incremental cache threading GDN-2 states/conv/key-shift, Attention KV/RoPE/V-blend pending, Lattice raw states, and N-level Router/Dechunk states, with parallel bulk segment prefill.
+  - **UTF-8 Safe Generation (`generate`)**: Built-in RFC 3629 UTF-8 grammar DFA (`utf8_safe=True`), budget-aware character-boundary termination (blocks invalid bytes, `BOS`/`MASK`, and mid-character truncation), plus opt-in `min_p` sampling (`min_p=0.0` default).
 
 ---
 
@@ -39,6 +41,20 @@ Pure-PyTorch **N-level hierarchical UTF-8 byte-level language model** (tokenizer
 - **Japanese (`23 chunks / 101 B = 0.228`)**
   - Text: `日本語の文章は、美術の小説から「シュリームランジャーズ」と呼ぶ。  そ`
   - Chunks: `日|本語|の|文章|は、|美術|の|小説|か|ら|「|シ|ュ|リ|ーム|ラン|ジャ|ーズ|」と|呼|ぶ|。  |そ`
+
+---
+
+## Streaming Cache & Bulk Prefill Benchmarks (`2L_110M` `best.pt`, RTX 2060 6GB, FP16)
+
+- **64B Greedy Generation (`12B` prompt)**: `42.32s` (`use_cache=False`) → **`8.51s`** (`use_cache=True`, **~5.0× speedup**, 64/64 exact byte match, 0 new parameters).
+- **Bulk Cached Prefill vs. Serial Stream Prefill** (median of 2 timed runs after warmup, `full == serial == bulk` 64B greedy match on all 4 cases):
+
+| Batch × Input (incl. BOS) | Serial Prefill | Bulk Prefill | Speedup | Peak Prefill VRAM (Serial / Bulk) | 64B Greedy Match |
+| :---: | :---: | :---: | :---: | :---: | :---: |
+| `1 × 32` | `2.332s` | **`0.256s`** | **9.1×** | `671.4 / 672.2 MiB` | Exact |
+| `1 × 512` | `59.100s` | **`0.521s`** | **113.5×** | `673.1 / 699.9 MiB` | Exact |
+| `1 × 2048` | `231.180s` | **`0.781s`** | **296.2×** | `678.6 / 797.9 MiB` | Exact |
+| `2 × 512` | `117.702s` | **`0.751s`** | **156.8×** | `675.9 / 703.4 MiB` | Exact |
 
 ---
 
@@ -86,7 +102,24 @@ Open `notebooks/02_hnet_hierarchical_train.ipynb` on Colab (T4 / L4 / A100), set
 python scripts/merge_checkpoints.py --inputs ckpt_a.pt ckpt_b.pt --output merged_soup.pt
 ```
 
-### 5. Inspect N-Level Chunk Boundaries (`L1` / `L2` / `L3+`)
+### 5. Cached UTF-8 Safe Generation & Streaming API
+```python
+import torch
+from hnets import HierarchicalHNetLM, PRESETS
+
+model = HierarchicalHNetLM(PRESETS["2L_110M"]).cuda().eval()
+prompt = torch.tensor([[256] + list("대한민국의 수도는".encode("utf-8"))], device="cuda")
+
+# Fast cached generation with RFC 3629 UTF-8 safety and optional min-p
+out_ids = model.generate(prompt, max_new_tokens=64, temperature=0.8, use_cache=True, utf8_safe=True, min_p=0.05)
+print(bytes(out_ids[0, 1:].tolist()).decode("utf-8"))
+
+# Explicit segment prefill + single-byte step (multi-turn / streaming)
+prefilled = model.prefill(prompt, last_token_only=True)
+stepped = model.step(out_ids[:, -1:], prefilled["cache"], last_token_only=True)
+```
+
+### 6. Inspect N-Level Chunk Boundaries (`L1` / `L2` / `L3+`)
 ```python
 from hnets import HierarchicalHNetLM, PRESETS, inspect_hierarchical_chunks
 
