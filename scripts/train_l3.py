@@ -170,6 +170,9 @@ def main():
     ap.add_argument('--out-dir',default=r'E:\dev\ml_proj\checkpoints\3L_150M_t4' if os.name=='nt' else '/content/H-nets/checkpoints/3L_150M_t4')
     ap.add_argument('--bridge-init',choices=('random','svd'),default='svd')
     ap.add_argument('--stop-step',type=int,default=0)
+    ap.add_argument('--wandb-project',type=str,default='')
+    ap.add_argument('--wandb-name',type=str,default='')
+    ap.add_argument('--wandb-id',type=str,default='')
     ap.add_argument('--resume',action='store_true')
     ap.add_argument('--smoke',action='store_true')
     args=ap.parse_args()
@@ -193,7 +196,7 @@ def main():
     start=updates=skipped=0;best=float('inf');loaded=None;resume_info={}
     if args.resume:
         loaded=torch.load(outdir/'latest.pt',map_location='cpu',weights_only=False)
-        allowed=('resume','out_dir','init_ckpt','seq_len','batch_size','grad_accum','amp','grad_checkpoint','log_every','save_every','eval_every','stop_step')
+        allowed=('resume','out_dir','init_ckpt','seq_len','batch_size','grad_accum','amp','grad_checkpoint','log_every','save_every','eval_every','stop_step','wandb_project','wandb_name','wandb_id')
         for k,v in loaded['args'].items():
             if k not in allowed and vars(args).get(k)!=v:raise ValueError(f'Changed training recipe:{k}')
         model.load_state_dict(loaded['model'],strict=True);opt.load_state_dict(loaded['optimizer'])
@@ -206,9 +209,20 @@ def main():
         resume_info['new_geometry']={k:vars(args)[k] for k in ('seq_len','batch_size','grad_accum')}
         restore_rng(loaded['rng'])
     del loaded
+    wb=None
+    if args.wandb_project:
+        import wandb
+        wb=wandb.init(project=args.wandb_project,name=args.wandb_name or outdir.name,
+                      id=args.wandb_id or None,resume='allow',config=vars(args))
     def emit(row):
         with (outdir/'train_log.jsonl').open('a',encoding='utf-8') as f:f.write(json.dumps(row,ensure_ascii=False)+'\n')
         print(json.dumps(row,ensure_ascii=False),flush=True)
+        if wb is not None:
+            ev=row.get('event')
+            if ev=='train':
+                wb.log({f'train/{k}':row[k] for k in ('train_lm','L1_ratio','L2_ratio','total_ratio','grad_norm','lr_mult','scale','peak_MiB','seconds_per_step') if k in row},step=row['step'])
+            elif ev=='eval':
+                wb.log({f'eval/{k}':v for k,v in row['eval'].items() if isinstance(v,(int,float))},step=row['step'])
     def save(name,step):
         payload=dict(model=model.state_dict(),optimizer=opt.state_dict(),scaler=scaler.state_dict(),rng=rng_state(),
                      stream=stream.state_dict(),args=vars(args),step=step,updates=updates,skipped=skipped,best_eval=best,
@@ -274,6 +288,7 @@ def main():
         for prompt in ('대한민국의 수도는 ','Artificial intelligence ','日本語の文章は'):
             with torch.autocast('cuda',dtype=amp):ids=model.generate(torch.tensor([encode_utf8(prompt,model.cfg.bos_id)],device=device),96,.8,use_cache=False)
             text=decode_utf8(ids[0].tolist());emit(dict(event='sample',prompt=prompt,text=text,chunks=chunks(model,text,device,amp)))
+    if wb is not None:wb.finish()
 
 
 if __name__=='__main__':main()
