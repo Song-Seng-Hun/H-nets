@@ -1790,7 +1790,7 @@ def _stream_center(m: CentralHybridLM, x, state, byte_pos, cum_ratio):
     return m.out_norm(x if m.ldm is not None else history[-1]), {'blocks': tuple(new), 'last_byte_pos': int(positions[0, -1]), 'count': s.get('count', 0) + x.size(1)}
 
 
-def _stream_stage(m: HNetStage, x, state, observed_id, byte_pos, cum_ratio, replay, trace, row):
+def _stream_stage(m: HNetStage, x, state, observed_id, byte_pos, cum_ratio, replay, trace, row, central_hook=None):
     s = state or {}
     L = x.size(1)
     positions = torch.as_tensor(byte_pos, device=x.device, dtype=torch.long).reshape(1, L)
@@ -1832,7 +1832,7 @@ def _stream_stage(m: HNetStage, x, state, observed_id, byte_pos, cum_ratio, repl
     last_selected = s.get('last_selected_byte_pos')
     down_in = z
     if selected.numel():
-        zi, inner_state = _stream_body(m.inner, z[:, selected], inner_state, None, positions[:, selected], cum_ratio * m.spec.target_ratio, replay, trace, row)
+        zi, inner_state = _stream_body(m.inner, z[:, selected], inner_state, None, positions[:, selected], cum_ratio * m.spec.target_ratio, replay, trace, row, central_hook)
         down_in = z.index_copy(1, selected, zi)
         last_selected = int(positions[0, selected[-1]])
     zd = m.down_proj(down_in)
@@ -1871,10 +1871,12 @@ def _stream_stage(m: HNetStage, x, state, observed_id, byte_pos, cum_ratio, repl
     return m.dec_norm(hd), new
 
 
-def _stream_body(m, x, state, observed_id, byte_pos, cum_ratio, replay, trace, row):
+def _stream_body(m, x, state, observed_id, byte_pos, cum_ratio, replay, trace, row, central_hook=None):
     if isinstance(m, HNetStage):
-        return _stream_stage(m, x, state, observed_id, byte_pos, cum_ratio, replay, trace, row)
+        return _stream_stage(m, x, state, observed_id, byte_pos, cum_ratio, replay, trace, row, central_hook)
     if isinstance(m, CentralHybridLM):
+        if central_hook is not None:
+            return central_hook(m, x, state, byte_pos, cum_ratio)
         return _stream_center(m, x, state, byte_pos, cum_ratio)
     raise NotImplementedError('This central leaf does not expose streaming state; use the unchanged cache-free path.')
 
@@ -1984,6 +1986,7 @@ class HierarchicalHNetLM(nn.Module):
         boundary_replay: Optional[Dict[int, torch.Tensor]] = None, return_trace: bool = False,
         target_ids: Optional[torch.Tensor] = None, last_token_only: bool = False,
         bulk: bool = False,
+        central_hook=None,
     ) -> Dict[str, torch.Tensor]:
         """Consume new bytes only; caches contain full KV history, not a bounded memory.
 
@@ -2020,7 +2023,7 @@ class HierarchicalHNetLM(nn.Module):
                 if cols.numel():
                     token = input_ids[row:row + 1, cols]
                     positions = torch.arange(offset, offset + cols.numel(), device=input_ids.device).unsqueeze(0)
-                    out, body_state = _stream_body(self.body, self.embed(token), body_state, token if isinstance(self.body, HNetStage) else None, positions, 1., boundary_replay, trace, row)
+                    out, body_state = _stream_body(self.body, self.embed(token), body_state, token if isinstance(self.body, HNetStage) else None, positions, 1., boundary_replay, trace, row, central_hook)
                     values = values.index_copy(1, cols, out.to(values.dtype))
                     offset += cols.numel()
                 outputs.append(values)
@@ -2031,7 +2034,7 @@ class HierarchicalHNetLM(nn.Module):
                         values.append(self.embed.weight.new_zeros(1, 1, self.lm_head.in_features))
                         continue
                     token = input_ids[row:row + 1, col:col + 1]
-                    out, body_state = _stream_body(self.body, self.embed(token), body_state, int(token.item()), offset, 1., boundary_replay, trace, row)
+                    out, body_state = _stream_body(self.body, self.embed(token), body_state, int(token.item()), offset, 1., boundary_replay, trace, row, central_hook)
                     values.append(out)
                     offset += 1
                 outputs.append(torch.cat(values, dim=1) if values else self.embed.weight.new_zeros(1, 0, self.lm_head.in_features))

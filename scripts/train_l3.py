@@ -72,11 +72,50 @@ def transplant_bridges(model,src):
     return records
 
 
-def build_model(args,device):
+def validate_resume(args,checkpoint):
+    previous=checkpoint['args']
+    if args.steps<previous['steps']:raise ValueError('Resume may extend steps, not shrink the recorded budget')
+    end=args.steps if args.stop_step==0 else args.stop_step
+    if end<checkpoint['step']:raise ValueError('Stop step precedes checkpoint')
+    allowed=('steps','resume','out_dir','init_ckpt','seq_len','batch_size','grad_accum','amp','grad_checkpoint',
+             'log_every','save_every','eval_every','stop_step','wandb_project','wandb_name','wandb_id',
+             'drive_folder_id','max_grad_norm_skip')
+    for key,value in previous.items():
+        if key not in allowed and vars(args).get(key)!=value:raise ValueError(f'Changed training recipe:{key}')
+    return dict(previous_steps=previous['steps'],target_steps=args.steps,
+                previous_lr_mult=wsd_lr_mult(checkpoint['step'],previous['steps'],previous['warmup']),
+                resumed_lr_mult=wsd_lr_mult(checkpoint['step']+1,args.steps,args.warmup))
+
+
+def should_skip_grad_spike(grad_norm,max_grad_norm_skip):
+    """Return True when a finite grad norm exceeds the positive spike ceiling."""
+    return max_grad_norm_skip>0 and math.isfinite(grad_norm) and grad_norm>max_grad_norm_skip
+
+
+def check_batch_lr_guard(seq_len,batch_size,grad_accum,lr,muon_lr):
+    """Warn when a very small effective byte batch (<8192) is paired with large-batch LRs."""
+    eff_bytes=seq_len*batch_size*grad_accum
+    if eff_bytes<8192 and (lr>3e-4 or muon_lr>.012):
+        scale=eff_bytes/16384.
+        return dict(event='guard_warning',kind='small_batch_high_lr',effective_bytes=eff_bytes,
+                    lr=lr,muon_lr=muon_lr,suggested_lr=round(5e-4*scale,6),suggested_muon_lr=round(.02*scale,5))
+    return None
+
+
+def build_model(args,device,checkpoint=None):
     cfg=copy.deepcopy(PRESETS['3L_150M_384'])
     cfg.use_attnres=True
     cfg.sigreg_num_slices=64
     cfg.use_grad_checkpoint=args.grad_checkpoint
+    if checkpoint is not None:
+        expected=asdict(cfg);saved=checkpoint['config']
+        if {k:v for k,v in expected.items() if k!='use_grad_checkpoint'}!={k:v for k,v in saved.items() if k!='use_grad_checkpoint'}:
+            raise ValueError('Resume architecture differs from checkpoint')
+        model=HierarchicalHNetLM(cfg)
+        model.load_state_dict(checkpoint['model'],strict=True)
+        details=dict(mode='full_resume',loaded=len(checkpoint['model']),skipped=0,
+                     source_step=checkpoint['step'],params=sum(p.numel() for p in model.parameters()))
+        return model.to(device),details
     model=HierarchicalHNetLM(cfg)
     wp=apply_weight_programming(model,use_haar_v=True)
     ckpt=torch.load(args.init_ckpt,map_location='cpu',weights_only=False)
@@ -106,6 +145,55 @@ def build_model(args,device):
     del src,ckpt,dst
     gc.collect()
     return model.to(device),details
+
+
+def create_drive_service():
+    import google.auth
+    import google_auth_httplib2
+    import httplib2
+    from googleapiclient.discovery import build
+    credentials,_=google.auth.default(scopes=['https://www.googleapis.com/auth/drive'])
+    transport=httplib2.Http(timeout=60)
+    # Drive uses308 Resume Incomplete without Location; it is not a redirect.
+    transport.redirect_codes=transport.redirect_codes-{308}
+    return build('drive','v3',http=google_auth_httplib2.AuthorizedHttp(credentials,http=transport),cache_discovery=False)
+
+
+def upload_drive_file(service,path,folder_id,step,emit,timeout=600):
+    """Upload a complete binary revision and check Drive's server-reported checksum."""
+    from googleapiclient.http import MediaFileUpload
+    path=Path(path);media=None
+    try:
+        md5=hashlib.md5();sha=hashlib.sha256()
+        with path.open('rb') as f:
+            for chunk in iter(lambda:f.read(8*1024*1024),b''):md5.update(chunk);sha.update(chunk)
+        escaped=path.name.replace('\\','\\\\').replace("'","\\'")
+        matches=service.files().list(q=f"'{folder_id}' in parents and name='{escaped}' and trashed=false",
+                                     fields='files(id)',pageSize=10).execute()['files']
+        if len(matches)>1:raise ValueError('Ambiguous Drive backup filename')
+        media=MediaFileUpload(str(path),mimetype='application/octet-stream',chunksize=8*1024*1024,resumable=True)
+        body={'appProperties':{'step':str(step),'sha256':sha.hexdigest()}}
+        fields='id,name,size,md5Checksum,webViewLink'
+        if matches:
+            request=service.files().update(fileId=matches[0]['id'],body=body,media_body=media,fields=fields,keepRevisionForever=False)
+        else:
+            body.update(name=path.name,parents=[folder_id])
+            request=service.files().create(body=body,media_body=media,fields=fields,keepRevisionForever=False)
+        result=None;started=time.monotonic()
+        while result is None:
+            if time.monotonic()-started>timeout:raise TimeoutError('Drive upload time limit')
+            _,result=request.next_chunk(num_retries=1)
+        if int(result['size'])!=path.stat().st_size or result['md5Checksum']!=md5.hexdigest():
+            raise RuntimeError('Drive upload checksum mismatch')
+        emit(dict(event='cloud_backup',provider='drive',status='uploaded',step=step,file=path.name,
+                  file_id=result['id'],bytes=path.stat().st_size,sha256=sha.hexdigest(),url=result.get('webViewLink')))
+        return result
+    except Exception as exc:
+        emit(dict(event='cloud_backup',provider='drive',status='unconfirmed',step=step,file=path.name,error_type=type(exc).__name__))
+        return None
+    finally:
+        if media is not None:media.stream().close()
+
 
 
 def build_optimizer(model,args):
@@ -148,6 +236,22 @@ def chunks(model,text,device,amp):
     return '\n'.join(f"L{v['level']} (r_parent={v['ratio_vs_parent']:.4f},r_bytes={v['ratio_vs_bytes']:.4f}): {v['text']}" for v in info['levels'])
 
 
+@torch.no_grad()
+def sample_previews(model,device,amp,step,phase,emit):
+    rng=rng_state();was_training=model.training
+    model.eval()
+    try:
+        torch.manual_seed(2026)
+        for lang,prompt in (('ko','대한민국의 수도는 '),('en','Artificial intelligence '),('ja','日本語の文章は')):
+            with torch.autocast(device.type,dtype=amp,enabled=device.type=='cuda'):
+                ids=model.generate(torch.tensor([encode_utf8(prompt,model.cfg.bos_id)],device=device),96,.8,use_cache=False)
+            text=decode_utf8(ids[0].tolist())
+            emit(dict(event='sample',step=step,phase=phase,language=lang,prompt=prompt,text=text,
+                      chunks=chunks(model,text,device,amp)))
+    finally:
+        restore_rng(rng);model.train(was_training)
+
+
 def main():
     ap=argparse.ArgumentParser(description=__doc__)
     ap.add_argument('--steps',type=int,default=2000)
@@ -173,11 +277,14 @@ def main():
     ap.add_argument('--wandb-project',type=str,default='')
     ap.add_argument('--wandb-name',type=str,default='')
     ap.add_argument('--wandb-id',type=str,default='')
+    ap.add_argument('--drive-folder-id',default='')
+    ap.add_argument('--max-grad-norm-skip',type=float,default=20.0)
     ap.add_argument('--resume',action='store_true')
     ap.add_argument('--smoke',action='store_true')
     args=ap.parse_args()
     if min(args.steps,args.seq_len,args.batch_size,args.grad_accum,args.eval_every,args.save_every,args.log_every)<1:
         ap.error('Positive sizes/intervals required')
+    if args.max_grad_norm_skip<0:ap.error('max_grad_norm_skip must be >= 0')
     stop_step=args.steps if args.stop_step==0 else args.stop_step
     if not (1<=stop_step<=args.steps):ap.error('stop_step must be in [1, steps]')
     if args.smoke and args.steps!=20:ap.error('Smoke requires20steps')
@@ -189,17 +296,21 @@ def main():
     if not torch.cuda.is_available():raise RuntimeError('CUDA required')
     torch.set_num_threads(4);set_seed(args.seed)
     device=torch.device('cuda');amp=amp_dtype_for(args.amp,device)
-    model,transfer=build_model(args,device)
+    loaded=torch.load(outdir/'latest.pt',map_location='cpu',weights_only=False) if args.resume else None
+    schedule=validate_resume(args,loaded) if loaded is not None else None
+    drive_service=None
+    if args.drive_folder_id:
+        drive_service=create_drive_service()
+        folder=drive_service.files().get(fileId=args.drive_folder_id,fields='mimeType,capabilities(canAddChildren)').execute()
+        if folder['mimeType']!='application/vnd.google-apps.folder' or not folder.get('capabilities',{}).get('canAddChildren'):
+            raise PermissionError('Drive backup folder is not writable')
+    model,transfer=build_model(args,device,loaded)
     (outdir/'transfer.json').write_text(json.dumps(transfer,indent=2),encoding='utf-8')
     opt=build_optimizer(model,args)
     scaler=torch.amp.GradScaler('cuda',enabled=amp==torch.float16,init_scale=256.)
-    start=updates=skipped=0;best=float('inf');loaded=None;resume_info={}
+    start=updates=skipped=0;best=float('inf');resume_info={};resume_rng=None
     if args.resume:
-        loaded=torch.load(outdir/'latest.pt',map_location='cpu',weights_only=False)
-        allowed=('resume','out_dir','init_ckpt','seq_len','batch_size','grad_accum','amp','grad_checkpoint','log_every','save_every','eval_every','stop_step','wandb_project','wandb_name','wandb_id')
-        for k,v in loaded['args'].items():
-            if k not in allowed and vars(args).get(k)!=v:raise ValueError(f'Changed training recipe:{k}')
-        model.load_state_dict(loaded['model'],strict=True);opt.load_state_dict(loaded['optimizer'])
+        opt.load_state_dict(loaded['optimizer'])
         if loaded['scaler']:scaler.load_state_dict(loaded['scaler'])
         start,updates,skipped,best=(loaded[k] for k in ('step','updates','skipped','best_eval'))
     stream=CheckpointWikiStream(seq_len=args.seq_len,batch_size=args.batch_size,bos_id=model.cfg.bos_id,seed=42,skip_articles=args.skip_articles)
@@ -207,33 +318,59 @@ def main():
         resume_info=load_stream_flexible(stream,loaded['stream'])
         resume_info['old_geometry']={k:loaded['args'][k] for k in ('seq_len','batch_size','grad_accum')}
         resume_info['new_geometry']={k:vars(args)[k] for k in ('seq_len','batch_size','grad_accum')}
-        restore_rng(loaded['rng'])
+        resume_info['schedule']=schedule
+        resume_rng=loaded['rng']
     del loaded
-    wb=None
+    gc.collect()
+    wb=None;sample_rows=[]
     if args.wandb_project:
         import wandb
         wb=wandb.init(project=args.wandb_project,name=args.wandb_name or outdir.name,
                       id=args.wandb_id or None,resume='allow',config=vars(args))
+    if resume_rng is not None:restore_rng(resume_rng)
     def emit(row):
         with (outdir/'train_log.jsonl').open('a',encoding='utf-8') as f:f.write(json.dumps(row,ensure_ascii=False)+'\n')
         print(json.dumps(row,ensure_ascii=False),flush=True)
         if wb is not None:
             ev=row.get('event')
             if ev=='train':
-                wb.log({f'train/{k}':row[k] for k in ('train_lm','L1_ratio','L2_ratio','total_ratio','grad_norm','lr_mult','scale','peak_MiB','seconds_per_step') if k in row},step=row['step'])
+                first_non_eval=row['step']<=start+5 and row['step']%args.eval_every!=0 and row['step']!=stop_step
+                wb.log({'train/lm':row['train_lm'],**{f'train/{k}':row[k] for k in ('L1_ratio','L2_ratio','grad_norm')}},
+                       step=row['step'],commit=first_non_eval)
             elif ev=='eval':
-                wb.log({f'eval/{k}':v for k,v in row['eval'].items() if isinstance(v,(int,float))},step=row['step'])
+                wb.log({f'eval/{k}':row['eval'][k] for k in ('mean','ko','en','ja','code')},step=row['step'])
+            elif ev=='sample':
+                sample_rows.append([row['step'],row['phase'],row['language'],row['prompt'],row['text'],row['chunks']])
+                if len(sample_rows)%3==0:
+                    wb.log({'eval/generated_samples':wandb.Table(
+                        columns=['step','phase','language','prompt','text','L1_L2_chunks'],
+                        data=list(sample_rows))},step=row['step'])
     def save(name,step):
         payload=dict(model=model.state_dict(),optimizer=opt.state_dict(),scaler=scaler.state_dict(),rng=rng_state(),
                      stream=stream.state_dict(),args=vars(args),step=step,updates=updates,skipped=skipped,best_eval=best,
                      config=asdict(model.cfg),preset='3L_150M_384')
         save_checkpoint_atomic(outdir/name,payload)
         emit(dict(event='checkpoint',step=step,file=name,stream_batches=stream.batches))
+        if drive_service is not None and name in ('latest.pt','best.pt'):
+            state=rng_state()
+            try:
+                cloud_path=outdir/name
+                if name=='best.pt':
+                    cloud_path=outdir/'best_model.pt'
+                    save_checkpoint_atomic(cloud_path,dict(model=payload['model'],config=payload['config'],
+                        preset=payload['preset'],step=step,best_eval=best,checkpoint_kind='weights_only'))
+                for filename in ('train_log.jsonl','transfer.json','summary.json'):
+                    extra=outdir/filename
+                    if extra.is_file():upload_drive_file(drive_service,extra,args.drive_folder_id,step,emit)
+                upload_drive_file(drive_service,cloud_path,args.drive_folder_id,step,emit)
+            finally:restore_rng(state)
     groups=[dict(muon=g['use_muon'],lr_mult=g['lr_mult'],params=sum(p.numel() for p in g['params'])) for g in opt.param_groups]
     emit(dict(event='start',pid=os.getpid(),args=vars(args),start_step=start,amp=str(amp),scale=scaler.get_scale(),
               gpu=torch.cuda.get_device_name(),torch=torch.__version__,optimizer_groups=groups,resume=resume_info,
-              transfer={k:transfer[k] for k in ('loaded','skipped','outer_equal','center_equal','l2_loaded','params')}))
-    torch.cuda.reset_peak_memory_stats();wall=time.perf_counter();compute=[];ratios=[]
+              transfer={k:transfer[k] for k in ('mode','loaded','skipped','outer_equal','center_equal','l2_loaded','params') if k in transfer}))
+    guard_warn=check_batch_lr_guard(args.seq_len,args.batch_size,args.grad_accum,args.lr,args.muon_lr)
+    if guard_warn is not None:emit(guard_warn)
+    torch.cuda.reset_peak_memory_stats();wall=time.perf_counter();compute=[];ratios=[];spike_skipped=0
     for step in range(start+1,stop_step+1):
         mult=wsd_lr_mult(step,args.steps,args.warmup,decay_frac=.25)
         for g in opt.param_groups:
@@ -250,25 +387,28 @@ def main():
             r1+=float(out['L1_ratio'].detach())/args.grad_accum;r2+=float(out['L2_ratio'].detach())/args.grad_accum
             torch.cuda.synchronize();compute_sec+=time.perf_counter()-t
             del out,loss,x,y
-        gn=float('nan')
+        gn=float('nan');spike=False
         if bad:skipped+=1
         else:
             torch.cuda.synchronize();t=time.perf_counter();scaler.unscale_(opt)
             gn=float(torch.nn.utils.clip_grad_norm_(model.parameters(),1.))
-            if math.isfinite(gn):scaler.step(opt);updates+=1
-            else:skipped+=1
+            spike=should_skip_grad_spike(gn,args.max_grad_norm_skip)
+            if math.isfinite(gn) and not spike:scaler.step(opt);updates+=1
+            else:skipped+=1;spike_skipped+=int(spike)
             scaler.update();torch.cuda.synchronize();compute_sec+=time.perf_counter()-t
         opt.zero_grad(set_to_none=True);compute.append(compute_sec);ratios.append((r1,r2))
-        if step==start+1 or step%args.log_every==0 or step==stop_step or bad or not math.isfinite(gn):
+        if step<=start+5 or step%args.log_every==0 or step==stop_step or bad or not math.isfinite(gn) or spike:
             sec=(time.perf_counter()-wall)/(step-start)
-            emit(dict(event='train',step=step,updates=updates,skipped=skipped,train_lm=lm,L1_ratio=r1,L2_ratio=r2,
-                      total_ratio=r1*r2,grad_norm=gn,lr_mult=mult,scale=scaler.get_scale(),peak_MiB=torch.cuda.max_memory_allocated()/2**20,
-                      compute_seconds=compute_sec,seconds_per_step=sec,eta_minutes=(stop_step-step)*sec/60))
+            emit(dict(event='train',step=step,updates=updates,skipped=skipped,spike=spike,spike_skipped=spike_skipped,
+                      train_lm=lm,L1_ratio=r1,L2_ratio=r2,total_ratio=r1*r2,grad_norm=gn,lr_mult=mult,scale=scaler.get_scale(),
+                      peak_MiB=torch.cuda.max_memory_allocated()/2**20,compute_seconds=compute_sec,seconds_per_step=sec,
+                      eta_minutes=(stop_step-step)*sec/60))
         if step%args.eval_every==0 or step==stop_step:
             rng=rng_state();ev=evaluate(model,device,amp)
             previews={lang:chunks(model,text,device,amp) for lang,text in [('ko','대한민국의 수도 서울은 한강을 중심으로 발전했다.'),('en','Hierarchical models learn dynamic byte boundaries.'),('ja','日本語の文章から単語の境界を見つける。')]}
             restore_rng(rng);emit(dict(event='eval',step=step,eval=ev,chunks=previews))
             if not math.isfinite(ev['mean']):raise FloatingPointError('Nonfinite eval')
+            if not args.smoke:sample_previews(model,device,amp,step,'eval',emit)
             if ev['mean']<best:best=ev['mean'];save('best.pt',step)
         if step==int(round(args.steps*.75)):save('stable.pt',step)
         if step%args.save_every==0 or step in (stop_step,args.steps,int(round(args.steps*.75))):save('latest.pt',step)
@@ -278,16 +418,16 @@ def main():
         assert updates==20 and skipped==0,(updates,skipped)
         assert ratios==[] or all(0<a<1 and 0<b<1 for a,b in ratios),ratios
         assert (outdir/'best.pt').is_file() and (outdir/'latest.pt').is_file()
-    summary=dict(event='complete',step=stop_step,target_steps=args.steps,updates=updates,skipped=skipped,best_eval=best,peak_MiB=peak,
+    summary=dict(event='complete',step=stop_step,target_steps=args.steps,updates=updates,skipped=skipped,spike_skipped=spike_skipped,best_eval=best,peak_MiB=peak,
                  mean_compute_seconds=sum(compute)/len(compute) if compute else None,
                  mean_wall_seconds=(time.perf_counter()-wall)/len(compute) if compute else None,
                  ratios_minmax={f'L{i+1}':[min(v[i] for v in ratios),max(v[i] for v in ratios)] for i in (0,1)} if ratios else {})
     emit(summary);(outdir/('resume-check.json' if start==stop_step else 'summary.json')).write_text(json.dumps(summary,indent=2),encoding='utf-8')
     if not args.smoke:
-        model.eval()
-        for prompt in ('대한민국의 수도는 ','Artificial intelligence ','日本語の文章は'):
-            with torch.autocast('cuda',dtype=amp):ids=model.generate(torch.tensor([encode_utf8(prompt,model.cfg.bos_id)],device=device),96,.8,use_cache=False)
-            text=decode_utf8(ids[0].tolist());emit(dict(event='sample',prompt=prompt,text=text,chunks=chunks(model,text,device,amp)))
+        sample_previews(model,device,amp,stop_step,'final',emit)
+    if drive_service is not None:
+        for filename in ('summary.json','train_log.jsonl'):
+            upload_drive_file(drive_service,outdir/filename,args.drive_folder_id,stop_step,emit)
     if wb is not None:wb.finish()
 
 

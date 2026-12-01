@@ -1,0 +1,828 @@
+"""HiT v0.1 Vision Frontend and CentralPrefixAdapter for H-nets.
+
+Implements the fixed-budget image prefix pipeline (`Vision_IDEA_BACKLOG.md §4`)
+and the Prefix -> Append central connection contract (`Multimodal_v2 §9`, R11):
+  256x256 RGB -> PatchEmbed3D (d=384, N=256)
+              -> VisionStage (4x4 window attn)
+              -> 2x2 cell pool (d=768, N=64)
+              -> VisionStage (4x4 window attn)
+              -> Fixed K=32 query resampler (d=1024) + 2D slot coords
+              -> Lv3 bidirectional Full Attn (+ optional elem gate)
+              -> VisionPacket -> CentralPrefixAdapter -> CentralHybridLM
+
+Leaves `hnets/model.py` untouched so active training runs are never disturbed.
+"""
+
+from __future__ import annotations
+
+import math
+from contextlib import contextmanager
+from dataclasses import dataclass
+from typing import Any, Dict, Iterator, Optional, Tuple
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from hnets.model import (
+    CentralHybridLM,
+    HNetStage,
+    HierarchicalHNetLM,
+    RMSNorm,
+    SwiGLU,
+    _stream_center,
+)
+
+
+@dataclass(frozen=True)
+class VisionHiTConfig:
+    """Configuration for HiT v0.1 fixed-budget vision frontend."""
+
+    in_chans: int = 3
+    img_size: int = 256
+    patch_size: int = 16
+    t_patch: int = 1
+    d_lv1: int = 384
+    d_lv2: int = 768
+    d_lv3: int = 1024
+    heads_lv1: int = 6
+    heads_lv2: int = 12
+    heads_lv3: int = 16
+    window_size: int = 4
+    num_slots: int = 32
+    ffn_mult: float = 2.667
+    gate_mode: str = "elem"  # "elem" or "none"
+    n_registers: int = 0
+    dropout: float = 0.0
+    adapter_init_scale: float = 0.1
+    with_decoder: bool = False
+    skip_scale: float = 1.0
+
+    def __post_init__(self) -> None:
+        if self.img_size % self.patch_size != 0:
+            raise ValueError("img_size must be divisible by patch_size")
+        grid = self.img_size // self.patch_size
+        if grid % 2 != 0:
+            raise ValueError("Lv1 patch grid must be divisible by 2 for 2x2 pooling")
+        if grid % self.window_size != 0 or (grid // 2) % self.window_size != 0:
+            raise ValueError("Lv1 and Lv2 grids must be divisible by window_size")
+        if self.gate_mode not in ("elem", "none"):
+            raise ValueError(f"Unsupported gate_mode: {self.gate_mode}")
+        if self.d_lv1 % self.heads_lv1 or self.d_lv2 % self.heads_lv2 or self.d_lv3 % self.heads_lv3:
+            raise ValueError("Stage dims must be divisible by their head counts")
+
+
+@dataclass(frozen=True)
+class VisionPacket:
+    """Typed spatial vision packet for Prefix or time-ordered Append."""
+
+    tokens: torch.Tensor       # [B, K, d_lv3]
+    valid: torch.Tensor        # [B, K] bool
+    slot_coords: torch.Tensor  # [B, K, 2] normalized (u, v) in [0, 1]
+    attn_weights: torch.Tensor # [B, K, N_lv2] resampler attention weights
+    frame_id: int = 0
+    capture_time: float = 0.0
+    available_at: float = 0.0
+    source_id: str = "screen"
+    dt_policy: str = "logical_unit"
+
+
+@dataclass(frozen=True)
+class VisionHierarchyCache:
+    """Encoder spatial states saved for symmetric VAE-Free U-Net decoding."""
+
+    grid_lv1: Tuple[int, int]
+    grid_lv2: Tuple[int, int]
+    h1: torch.Tensor
+    h2: torch.Tensor
+    attn_weights: torch.Tensor  # [B, K, N_lv2]
+
+
+def make_2d_sincos_pos_embed(grid_h: int, grid_w: int, dim: int, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+    """Build deterministic 2D sin-cos positional embeddings [1, grid_h * grid_w, dim]."""
+    if dim % 4 != 0:
+        raise ValueError("dim must be divisible by 4 for 2D sin-cos embeddings")
+    half = dim // 2
+    quarter = dim // 4
+    ys = torch.arange(grid_h, device=device, dtype=torch.float32) / max(grid_h, 1)
+    xs = torch.arange(grid_w, device=device, dtype=torch.float32) / max(grid_w, 1)
+    gy, gx = torch.meshgrid(ys, xs, indexing="ij")
+    omega = torch.exp(torch.arange(quarter, device=device, dtype=torch.float32) * (-math.log(10000.0) / quarter))
+    out_y = gy.reshape(-1, 1) * omega.view(1, -1) * 2.0 * math.pi
+    out_x = gx.reshape(-1, 1) * omega.view(1, -1) * 2.0 * math.pi
+    emb = torch.cat([out_y.sin(), out_y.cos(), out_x.sin(), out_x.cos()], dim=-1)
+    return emb.unsqueeze(0).to(dtype=dtype)
+
+
+def make_grid_coords(grid_h: int, grid_w: int, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+    """Cell-center normalized (u, v) coordinates in [0, 1], shape [1, grid_h * grid_w, 2]."""
+    ys = (torch.arange(grid_h, device=device, dtype=torch.float32) + 0.5) / grid_h
+    xs = (torch.arange(grid_w, device=device, dtype=torch.float32) + 0.5) / grid_w
+    gy, gx = torch.meshgrid(ys, xs, indexing="ij")
+    coords = torch.stack([gx.reshape(-1), gy.reshape(-1)], dim=-1)
+    return coords.unsqueeze(0).to(dtype=dtype)
+
+
+class PatchEmbed3D(nn.Module):
+    """Conv3d patchifier shared by images (T=1) and future video clips (T>1)."""
+
+    def __init__(self, in_chans: int, dim: int, patch_size: int = 16, t_patch: int = 1):
+        super().__init__()
+        self.patch_size = patch_size
+        self.t_patch = t_patch
+        self.proj = nn.Conv3d(
+            in_chans,
+            dim,
+            kernel_size=(t_patch, patch_size, patch_size),
+            stride=(t_patch, patch_size, patch_size),
+            bias=True,
+        )
+        self.norm = RMSNorm(dim)
+
+    def forward(self, x: torch.Tensor) -> Tuple[torch.Tensor, Tuple[int, int, int]]:
+        if x.ndim == 4:
+            x = x.unsqueeze(2)  # [B, C, 1, H, W]
+        if x.ndim != 5:
+            raise ValueError(f"Expected 4D or 5D image/video tensor, got shape {tuple(x.shape)}")
+        feat = self.proj(x)  # [B, D, T', H', W']
+        B, D, Tp, Hp, Wp = feat.shape
+        tokens = feat.permute(0, 2, 3, 4, 1).reshape(B, Tp * Hp * Wp, D)
+        return self.norm(tokens), (Tp, Hp, Wp)
+
+
+class BidirectionalAttnBlock(nn.Module):
+    """Bidirectional multi-head self-attention + SwiGLU with optional elem output gate."""
+
+    def __init__(self, dim: int, n_heads: int, ffn_mult: float = 2.667, gate_mode: str = "elem"):
+        super().__init__()
+        self.dim = dim
+        self.n_heads = n_heads
+        self.head_dim = dim // n_heads
+        self.gate_mode = gate_mode
+
+        self.norm1 = RMSNorm(dim)
+        self.qkv = nn.Linear(dim, dim * 3, bias=False)
+        self.out_proj = nn.Linear(dim, dim, bias=False)
+        self.gate_proj = nn.Linear(dim, dim, bias=True) if gate_mode == "elem" else None
+        if self.gate_proj is not None:
+            nn.init.zeros_(self.gate_proj.weight)
+            nn.init.constant_(self.gate_proj.bias, 2.0)  # sigmoid(2.0) ~ 0.88 open
+
+        self.norm2 = RMSNorm(dim)
+        self.ffn = SwiGLU(dim, hidden_mult=ffn_mult)
+
+    def forward(self, x: torch.Tensor, valid: Optional[torch.Tensor] = None) -> torch.Tensor:
+        B, N, D = x.shape
+        h = self.norm1(x)
+        q, k, v = self.qkv(h).chunk(3, dim=-1)
+        q = q.view(B, N, self.n_heads, self.head_dim).transpose(1, 2)
+        k = k.view(B, N, self.n_heads, self.head_dim).transpose(1, 2)
+        v = v.view(B, N, self.n_heads, self.head_dim).transpose(1, 2)
+
+        attn_mask = None
+        if valid is not None and not bool(valid.all()):
+            # SDPA bool mask: True = allowed to attend. Prevent all-False rows from producing NaN.
+            key_ok = valid[:, None, None, :]  # [B, 1, 1, N]
+            query_ok = valid[:, None, :, None]
+            eye = torch.eye(N, device=x.device, dtype=torch.bool).view(1, 1, N, N)
+            attn_mask = torch.where(query_ok, key_ok, eye)
+
+        y = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask, is_causal=False)
+        y = y.transpose(1, 2).contiguous().view(B, N, D)
+        if self.gate_proj is not None:
+            y = y * torch.sigmoid(self.gate_proj(h))
+        x = x + self.out_proj(y)
+        x = x + self.ffn(self.norm2(x))
+        if valid is not None:
+            x = x * valid.unsqueeze(-1).to(x.dtype)
+        return x
+
+
+class WindowVisionStage(nn.Module):
+    """2D non-overlapping local window self-attention stage (O(N * W^2))."""
+
+    def __init__(self, dim: int, n_heads: int, window_size: int = 4, ffn_mult: float = 2.667, gate_mode: str = "elem"):
+        super().__init__()
+        self.window_size = window_size
+        self.block = BidirectionalAttnBlock(dim, n_heads, ffn_mult=ffn_mult, gate_mode=gate_mode)
+
+    def forward(self, x: torch.Tensor, grid_hw: Tuple[int, int]) -> torch.Tensor:
+        B, N, D = x.shape
+        H, W = grid_hw
+        ws = self.window_size
+        if H * W != N or H % ws != 0 or W % ws != 0:
+            raise ValueError(f"Grid ({H}, {W}) incompatible with N={N} and window_size={ws}")
+        x_win = x.view(B, H // ws, ws, W // ws, ws, D).permute(0, 1, 3, 2, 4, 5).reshape(-1, ws * ws, D)
+        y_win = self.block(x_win)
+        return y_win.view(B, H // ws, W // ws, ws, ws, D).permute(0, 1, 3, 2, 4, 5).reshape(B, N, D)
+
+
+class FixedQueryResampler(nn.Module):
+    """Fixed-K cross-attention resampler preserving normalized 2D slot coordinates."""
+
+    def __init__(self, in_dim: int, out_dim: int, num_slots: int, n_heads: int):
+        super().__init__()
+        self.num_slots = num_slots
+        self.out_dim = out_dim
+        self.n_heads = n_heads
+        self.head_dim = out_dim // n_heads
+
+        self.in_proj = nn.Linear(in_dim, out_dim, bias=False)
+        self.in_norm = RMSNorm(out_dim)
+        self.coord_proj = nn.Linear(2, out_dim, bias=True)
+        self.queries = nn.Parameter(torch.randn(1, num_slots, out_dim) * 0.02)
+        self.q_norm = RMSNorm(out_dim)
+        self.k_proj = nn.Linear(out_dim, out_dim, bias=False)
+        self.v_proj = nn.Linear(out_dim, out_dim, bias=False)
+        self.out_proj = nn.Linear(out_dim, out_dim, bias=False)
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        coords: torch.Tensor,
+        valid: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        B, N, _ = x.shape
+        kv_in = self.in_norm(self.in_proj(x) + self.coord_proj(coords.to(x.dtype)))
+        q = self.q_norm(self.queries.expand(B, -1, -1))
+        k = self.k_proj(kv_in)
+        v = self.v_proj(kv_in)
+
+        qh = q.view(B, self.num_slots, self.n_heads, self.head_dim).transpose(1, 2)
+        kh = k.view(B, N, self.n_heads, self.head_dim).transpose(1, 2)
+        vh = v.view(B, N, self.n_heads, self.head_dim).transpose(1, 2)
+
+        scores = torch.matmul(qh.float(), kh.float().transpose(-2, -1)) / math.sqrt(self.head_dim)
+        if valid is not None and not bool(valid.all()):
+            scores = scores.masked_fill(~valid[:, None, None, :], -1e9)
+        attn_heads = F.softmax(scores, dim=-1)  # [B, H, K, N]
+        y = torch.matmul(attn_heads.to(vh.dtype), vh)
+        y = y.transpose(1, 2).contiguous().view(B, self.num_slots, self.out_dim)
+        out = q + self.out_proj(y)
+
+        # Head-averaged attention weights for interpretable normalized 2D slot coordinates
+        attn_mean = attn_heads.mean(dim=1)  # [B, K, N], rows sum to 1.0
+        slot_coords = torch.matmul(attn_mean, coords.float()).to(x.dtype)  # [B, K, 2]
+        return out, slot_coords, attn_mean
+
+
+class VisionHiTEncoder(nn.Module):
+    """HiT v0.1 fixed-budget encoder: 256x256 RGB -> VisionPacket(K=32, d=1024)."""
+
+    def __init__(self, cfg: VisionHiTConfig):
+        super().__init__()
+        self.cfg = cfg
+        self.patch_embed = PatchEmbed3D(cfg.in_chans, cfg.d_lv1, cfg.patch_size, cfg.t_patch)
+        self.lv1_stage = WindowVisionStage(cfg.d_lv1, cfg.heads_lv1, cfg.window_size, cfg.ffn_mult, cfg.gate_mode)
+        self.lv1_to_lv2 = nn.Sequential(RMSNorm(cfg.d_lv1), nn.Linear(cfg.d_lv1, cfg.d_lv2, bias=False))
+        self.lv2_stage = WindowVisionStage(cfg.d_lv2, cfg.heads_lv2, cfg.window_size, cfg.ffn_mult, cfg.gate_mode)
+        self.resampler = FixedQueryResampler(cfg.d_lv2, cfg.d_lv3, cfg.num_slots, cfg.heads_lv3)
+        self.lv3_block = BidirectionalAttnBlock(cfg.d_lv3, cfg.heads_lv3, cfg.ffn_mult, cfg.gate_mode)
+        self.lv3_registers = (
+            nn.Parameter(torch.randn(1, cfg.n_registers, cfg.d_lv3) * 0.02)
+            if cfg.n_registers > 0
+            else None
+        )
+        self.out_norm = RMSNorm(cfg.d_lv3)
+
+    def forward(
+        self,
+        images: torch.Tensor,
+        *,
+        frame_id: int = 0,
+        capture_time: float = 0.0,
+        available_at: float = 0.0,
+        source_id: str = "screen",
+    ) -> VisionPacket:
+        tokens, (Tp, Hp, Wp) = self.patch_embed(images)
+        if Tp != 1:
+            raise ValueError(f"HiT v0.1 expects T'=1 single-frame images, got T'={Tp}")
+        B = tokens.size(0)
+        pos1 = make_2d_sincos_pos_embed(Hp, Wp, self.cfg.d_lv1, tokens.device, tokens.dtype)
+        h1 = self.lv1_stage(tokens + pos1, (Hp, Wp))
+
+        # Fixed 2x2 cell pooling: [B, Hp*Wp, d1] -> [B, (Hp/2)*(Wp/2), d2]
+        h1_2d = h1.view(B, Hp // 2, 2, Wp // 2, 2, self.cfg.d_lv1).mean(dim=(2, 4))
+        H2, W2 = Hp // 2, Wp // 2
+        h2 = self.lv1_to_lv2(h1_2d.reshape(B, H2 * W2, self.cfg.d_lv1))
+        pos2 = make_2d_sincos_pos_embed(H2, W2, self.cfg.d_lv2, h2.device, h2.dtype)
+        h2 = self.lv2_stage(h2 + pos2, (H2, W2))
+
+        coords2 = make_grid_coords(H2, W2, h2.device, h2.dtype).expand(B, -1, -1)
+        slots, slot_coords, attn_weights = self.resampler(h2, coords2)
+
+        if self.lv3_registers is not None:
+            regs = self.lv3_registers.expand(B, -1, -1).to(slots.dtype)
+            lv3_in = torch.cat([regs, slots], dim=1)
+            lv3_out = self.lv3_block(lv3_in)[:, self.cfg.n_registers :]
+        else:
+            lv3_out = self.lv3_block(slots)
+
+        out_tokens = self.out_norm(lv3_out)
+        valid = torch.ones((B, self.cfg.num_slots), device=out_tokens.device, dtype=torch.bool)
+        return VisionPacket(
+            tokens=out_tokens,
+            valid=valid,
+            slot_coords=slot_coords,
+            attn_weights=attn_weights,
+            frame_id=frame_id,
+            capture_time=capture_time,
+            available_at=available_at,
+            source_id=source_id,
+        )
+
+    def encode_with_cache(
+        self,
+        images: torch.Tensor,
+        *,
+        time_emb: Optional[torch.Tensor] = None,
+        frame_id: int = 0,
+        capture_time: float = 0.0,
+        available_at: float = 0.0,
+        source_id: str = "screen",
+    ) -> Tuple[VisionPacket, VisionHierarchyCache]:
+        """Encode image and return spatial skip cache for U-Net decoding / Flow Matching."""
+        tokens, (Tp, Hp, Wp) = self.patch_embed(images)
+        if Tp != 1:
+            raise ValueError(f"HiT v0.1 expects T'=1 single-frame images, got T'={Tp}")
+        B = tokens.size(0)
+        pos1 = make_2d_sincos_pos_embed(Hp, Wp, self.cfg.d_lv1, tokens.device, tokens.dtype)
+        t_in = tokens + pos1
+        if time_emb is not None:
+            t_in = t_in + time_emb[:, None, :].to(t_in.dtype)
+        h1 = self.lv1_stage(t_in, (Hp, Wp))
+
+        h1_2d = h1.view(B, Hp // 2, 2, Wp // 2, 2, self.cfg.d_lv1).mean(dim=(2, 4))
+        H2, W2 = Hp // 2, Wp // 2
+        h2 = self.lv1_to_lv2(h1_2d.reshape(B, H2 * W2, self.cfg.d_lv1))
+        pos2 = make_2d_sincos_pos_embed(H2, W2, self.cfg.d_lv2, h2.device, h2.dtype)
+        h2 = self.lv2_stage(h2 + pos2, (H2, W2))
+
+        coords2 = make_grid_coords(H2, W2, h2.device, h2.dtype).expand(B, -1, -1)
+        slots, slot_coords, attn_weights = self.resampler(h2, coords2)
+
+        if self.lv3_registers is not None:
+            regs = self.lv3_registers.expand(B, -1, -1).to(slots.dtype)
+            lv3_out = self.lv3_block(torch.cat([regs, slots], dim=1))[:, self.cfg.n_registers :]
+        else:
+            lv3_out = self.lv3_block(slots)
+
+        out_tokens = self.out_norm(lv3_out)
+        valid = torch.ones((B, self.cfg.num_slots), device=out_tokens.device, dtype=torch.bool)
+        pkt = VisionPacket(
+            tokens=out_tokens,
+            valid=valid,
+            slot_coords=slot_coords,
+            attn_weights=attn_weights,
+            frame_id=frame_id,
+            capture_time=capture_time,
+            available_at=available_at,
+            source_id=source_id,
+        )
+        cache = VisionHierarchyCache(
+            grid_lv1=(Hp, Wp),
+            grid_lv2=(H2, W2),
+            h1=h1,
+            h2=h2,
+            attn_weights=attn_weights,
+        )
+        return pkt, cache
+
+
+class VisionHiTDecoder(nn.Module):
+    """Symmetric VAE-Free HiT U-Net pixel decoder (K=32, 1024 -> 64, 768 -> 256, 384 -> RGB)."""
+
+    def __init__(self, cfg: VisionHiTConfig):
+        super().__init__()
+        self.cfg = cfg
+        self.lv3_to_lv2 = nn.Sequential(RMSNorm(cfg.d_lv3), nn.Linear(cfg.d_lv3, cfg.d_lv2, bias=False))
+        self.lv2_skip = nn.Linear(cfg.d_lv2, cfg.d_lv2, bias=False)
+        self.lv2_stage = WindowVisionStage(cfg.d_lv2, cfg.heads_lv2, cfg.window_size, cfg.ffn_mult, cfg.gate_mode)
+
+        self.lv2_to_lv1 = nn.Sequential(RMSNorm(cfg.d_lv2), nn.Linear(cfg.d_lv2, cfg.d_lv1, bias=False))
+        self.lv1_skip = nn.Linear(cfg.d_lv1, cfg.d_lv1, bias=False)
+        self.lv1_stage = WindowVisionStage(cfg.d_lv1, cfg.heads_lv1, cfg.window_size, cfg.ffn_mult, cfg.gate_mode)
+
+        self.out_norm = RMSNorm(cfg.d_lv1)
+        self.pixel_head = nn.Linear(cfg.d_lv1, cfg.in_chans * cfg.patch_size * cfg.patch_size, bias=True)
+
+    def forward(
+        self,
+        lv3_tokens: torch.Tensor,
+        cache: VisionHierarchyCache,
+        *,
+        allow_skip: bool = True,
+        skip_mask_lv1: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """Decode [B, K, d_lv3] back to [B, C, H, W] pixel / velocity map.
+
+        Use `allow_skip=False` for bottleneck-only checks. When `skip_mask_lv1`
+        is provided (False on masked patches), both Lv1 and corresponding Lv2
+        skip paths are masked consistently; full masked SSL still requires
+        masking the encoder input as well.
+        """
+        B = lv3_tokens.size(0)
+        H2, W2 = cache.grid_lv2
+        H1, W1 = cache.grid_lv1
+
+        # 1. Soft unpool K=32 -> 8x8=64 using normalized transpose of resampler attention
+        a_t = cache.attn_weights.transpose(1, 2)  # [B, N_lv2, K]
+        a_t = a_t / a_t.sum(dim=-1, keepdim=True).clamp_min(1e-6)
+        u2 = torch.matmul(a_t.to(lv3_tokens.dtype), lv3_tokens)  # [B, 64, 1024]
+        h2 = self.lv3_to_lv2(u2)
+        if allow_skip and self.cfg.skip_scale > 0.0:
+            skip2 = self.lv2_skip(cache.h2)
+            if skip_mask_lv1 is not None:
+                # Mask Lv2 cell if ANY of its 2x2 Lv1 child patches is masked
+                mask2 = skip_mask_lv1.view(B, H2, 2, W2, 2).all(dim=(2, 4)).reshape(B, H2 * W2)
+                skip2 = skip2 * mask2.unsqueeze(-1).to(skip2.dtype)
+            h2 = h2 + self.cfg.skip_scale * skip2
+        pos2 = make_2d_sincos_pos_embed(H2, W2, self.cfg.d_lv2, h2.device, h2.dtype)
+        h2 = self.lv2_stage(h2 + pos2, (H2, W2))
+
+        # 2. Upsample 8x8 -> 16x16 (2x2 spatial repeat)
+        u1 = self.lv2_to_lv1(h2).view(B, H2, W2, self.cfg.d_lv1)
+        u1 = u1.repeat_interleave(2, dim=1).repeat_interleave(2, dim=2).reshape(B, H1 * W1, self.cfg.d_lv1)
+        if allow_skip and self.cfg.skip_scale > 0.0:
+            skip1 = self.lv1_skip(cache.h1)
+            if skip_mask_lv1 is not None:
+                skip1 = skip1 * skip_mask_lv1.unsqueeze(-1).to(skip1.dtype)
+            u1 = u1 + self.cfg.skip_scale * skip1
+        pos1 = make_2d_sincos_pos_embed(H1, W1, self.cfg.d_lv1, u1.device, u1.dtype)
+        h1 = self.lv1_stage(u1 + pos1, (H1, W1))
+
+        # 3. Unpatchify to [B, C, H, W]
+        p = self.cfg.patch_size
+        C = self.cfg.in_chans
+        patches = self.pixel_head(self.out_norm(h1))  # [B, H1*W1, C*p*p]
+        img = patches.view(B, H1, W1, C, p, p).permute(0, 3, 1, 4, 2, 5).reshape(B, C, H1 * p, W1 * p)
+        return img
+
+
+class VisionHiTAutoEncoder(nn.Module):
+    """Full VAE-Free HiT U-Net supporting pixel reconstruction and Rectified Flow generation."""
+
+    def __init__(self, cfg: VisionHiTConfig):
+        super().__init__()
+        self.cfg = cfg
+        self.encoder = VisionHiTEncoder(cfg)
+        self.decoder = VisionHiTDecoder(cfg)
+        self.time_mlp = nn.Sequential(
+            nn.Linear(cfg.d_lv1, cfg.d_lv1, bias=True),
+            nn.SiLU(),
+            nn.Linear(cfg.d_lv1, cfg.d_lv1, bias=True),
+        )
+
+    def _time_embed(self, t: torch.Tensor) -> torch.Tensor:
+        half = self.cfg.d_lv1 // 2
+        freqs = torch.exp(
+            torch.arange(half, device=t.device, dtype=torch.float32) * (-math.log(10000.0) / max(half - 1, 1))
+        )
+        ang = t.float().unsqueeze(-1) * freqs.view(1, -1) * 2.0 * math.pi
+        emb = torch.cat([ang.sin(), ang.cos()], dim=-1)
+        return self.time_mlp(emb.to(self.time_mlp[0].weight.dtype))
+
+    def reconstruct(
+        self,
+        images: torch.Tensor,
+        *,
+        center_fn: Optional[Any] = None,
+        allow_skip: bool = True,
+        skip_mask_lv1: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, VisionPacket]:
+        pkt, cache = self.encoder.encode_with_cache(images)
+        z = center_fn(pkt) if center_fn is not None else pkt.tokens
+        rec = self.decoder(z, cache, allow_skip=allow_skip, skip_mask_lv1=skip_mask_lv1)
+        return rec, pkt
+
+    def flow_loss(self, target_images: torch.Tensor, *, center_fn: Optional[Any] = None) -> torch.Tensor:
+        """VAE-Free Rectified Flow velocity loss directly in pixel space (x_0 -> x_1)."""
+        B = target_images.size(0)
+        x0 = torch.randn_like(target_images)
+        t = torch.rand((B,), device=target_images.device, dtype=target_images.dtype)
+        t_view = t.view(B, 1, 1, 1)
+        x_t = (1.0 - t_view) * x0 + t_view * target_images
+        v_target = target_images - x0
+
+        pkt, cache = self.encoder.encode_with_cache(x_t, time_emb=self._time_embed(t))
+        z = center_fn(pkt) if center_fn is not None else pkt.tokens
+        v_pred = self.decoder(z, cache, allow_skip=True)
+        return F.mse_loss(v_pred, v_target)
+
+    @torch.no_grad()
+    def sample_images(
+        self,
+        batch_size: int,
+        *,
+        steps: int = 8,
+        center_fn: Optional[Any] = None,
+        device: Optional[torch.device] = None,
+        dtype: torch.dtype = torch.float32,
+        generator: Optional[torch.Generator] = None,
+    ) -> torch.Tensor:
+        """Generate [B, C, H, W] images from Gaussian noise via Euler Flow steps."""
+        if steps < 1:
+            raise ValueError("steps must be >= 1")
+        dev = device or next(self.parameters()).device
+        x = torch.randn(
+            (batch_size, self.cfg.in_chans, self.cfg.img_size, self.cfg.img_size),
+            device=dev,
+            dtype=dtype,
+            generator=generator,
+        )
+        dt = 1.0 / steps
+        for s in range(steps):
+            t = torch.full((batch_size,), s * dt, device=dev, dtype=dtype)
+            pkt, cache = self.encoder.encode_with_cache(x, time_emb=self._time_embed(t))
+            z = center_fn(pkt) if center_fn is not None else pkt.tokens
+            v = self.decoder(z, cache, allow_skip=True)
+            x = x + dt * v
+        return x
+
+
+class CentralPrefixAdapter(nn.Module):
+    """Connects VisionPacket into CentralHybridLM via Prefix or streaming Append.
+
+    Contract:
+      - Text-only path (packet=None): exact Step-0 identity (calls center directly).
+      - Vision projection + non-zero scale gate: avoids dead zero*zero gradients while
+        keeping initial perturbation small (`adapter_init_scale`).
+      - Output ownership: only text positions are returned to text dechunk/decoder.
+      - Clock/dt: vision slots use logical dt=1 steps (`0..K-1` for prefix, or
+        `last_pos + 1..K` for append), preventing dt=0 no-update bugs in Lattice.
+    """
+
+    def __init__(self, center_dim: int = 1024, init_scale: float = 0.1):
+        super().__init__()
+        self.center_dim = center_dim
+        self.vis_norm = RMSNorm(center_dim)
+        self.vis_proj = nn.Linear(center_dim, center_dim, bias=False)
+        self.coord_embed = nn.Linear(2, center_dim, bias=True)
+        nn.init.zeros_(self.coord_embed.bias)
+        self.vis_scale = nn.Parameter(torch.full((center_dim,), float(init_scale)))
+        # Optional exact-identity text adapter (W_out=0 at Step-0)
+        self.text_norm = RMSNorm(center_dim)
+        self.text_w1 = nn.Linear(center_dim, center_dim // 4, bias=False)
+        self.text_w2 = nn.Linear(center_dim // 4, center_dim, bias=False)
+        nn.init.zeros_(self.text_w2.weight)
+
+    def project_vision(self, packet: VisionPacket) -> torch.Tensor:
+        h = self.vis_proj(self.vis_norm(packet.tokens)) + self.coord_embed(packet.slot_coords.to(packet.tokens.dtype))
+        y = h * self.vis_scale.to(h.dtype)
+        return y * packet.valid.unsqueeze(-1).to(y.dtype)
+
+    def adapt_text(self, text_tokens: torch.Tensor) -> torch.Tensor:
+        return text_tokens + self.text_w2(F.silu(self.text_w1(self.text_norm(text_tokens))))
+
+    def forward_center(
+        self,
+        center: CentralHybridLM,
+        vision_packet: Optional[VisionPacket],
+        text_tokens: torch.Tensor,
+        text_valid: torch.Tensor,
+        text_byte_pos: Optional[torch.Tensor] = None,
+        cum_ratio: float = 1.0,
+    ) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
+        if vision_packet is None:
+            B, M, _ = text_tokens.shape
+            pos = (
+                text_byte_pos
+                if text_byte_pos is not None
+                else torch.arange(M, device=text_tokens.device, dtype=torch.long).unsqueeze(0).expand(B, -1)
+            )
+            return center(text_tokens, valid=text_valid, observed_ids=None, byte_pos=pos, cum_ratio=cum_ratio)
+
+        B, M, D = text_tokens.shape
+        K = vision_packet.tokens.size(1)
+        vis_in = self.project_vision(vision_packet).to(text_tokens.dtype)
+        txt_in = self.adapt_text(text_tokens)
+
+        # Fast path when all vision slots are valid (no invalid slots to compact)
+        if bool(vision_packet.valid.all()):
+            combined = torch.cat([vis_in, txt_in], dim=1)
+            combined_valid = torch.cat([vision_packet.valid, text_valid], dim=1)
+            vis_pos = torch.arange(K, device=text_tokens.device, dtype=torch.long).unsqueeze(0).expand(B, -1)
+            if text_byte_pos is None:
+                txt_pos = torch.arange(K, K + M, device=text_tokens.device, dtype=torch.long).unsqueeze(0).expand(B, -1)
+            else:
+                txt_rel = text_byte_pos - text_byte_pos[:, :1]
+                txt_pos = K + txt_rel
+            combined_pos = torch.cat([vis_pos, txt_pos], dim=1)
+            out, metrics = center(
+                combined,
+                valid=combined_valid,
+                observed_ids=None,
+                byte_pos=combined_pos,
+                cum_ratio=cum_ratio,
+            )
+            text_out = out[:, K:] * text_valid.unsqueeze(-1).to(out.dtype)
+            return text_out, metrics
+
+        # Compact path: drop invalid vision slots per row so conv/V-blend/RoPE match streaming Append exactly
+        outputs = []
+        last_metrics: Dict[str, torch.Tensor] = {}
+        for row in range(B):
+            v_idx = vision_packet.valid[row].nonzero(as_tuple=True)[0]
+            t_idx = text_valid[row].nonzero(as_tuple=True)[0]
+            row_out = text_tokens.new_zeros(1, M, D)
+            if t_idx.numel() == 0:
+                outputs.append(row_out)
+                continue
+            v_row = vis_in[row : row + 1, v_idx]
+            t_row = txt_in[row : row + 1, t_idx]
+            kv = v_row.size(1)
+            mt = t_row.size(1)
+            comb = torch.cat([v_row, t_row], dim=1)
+            comb_valid = torch.ones((1, kv + mt), device=text_tokens.device, dtype=torch.bool)
+            v_pos = torch.arange(kv, device=text_tokens.device, dtype=torch.long).unsqueeze(0)
+            if text_byte_pos is None:
+                t_pos = torch.arange(kv, kv + mt, device=text_tokens.device, dtype=torch.long).unsqueeze(0)
+            else:
+                row_bp = text_byte_pos[row : row + 1, t_idx]
+                t_pos = kv + (row_bp - row_bp[:, :1])
+            comb_pos = torch.cat([v_pos, t_pos], dim=1)
+            out_r, last_metrics = center(
+                comb,
+                valid=comb_valid,
+                observed_ids=None,
+                byte_pos=comb_pos,
+                cum_ratio=cum_ratio,
+            )
+            row_out = row_out.index_copy(1, t_idx, out_r[:, kv:].to(row_out.dtype))
+            outputs.append(row_out)
+        return torch.cat(outputs, dim=0), last_metrics
+
+    def append_vision_to_center(
+        self,
+        center: CentralHybridLM,
+        vision_packet: VisionPacket,
+        center_state: Optional[Dict[str, Any]] = None,
+        cum_ratio: float = 1.0,
+    ) -> Tuple[torch.Tensor, Dict[str, Any]]:
+        """Append a single-row (B=1) VisionPacket at the current time cursor."""
+        if vision_packet.tokens.size(0) != 1:
+            raise ValueError("Streaming append expects batch size 1")
+        base_state = dict(center_state) if center_state else {}
+        if not bool(vision_packet.valid.all()):
+            valid_idx = vision_packet.valid[0].nonzero(as_tuple=True)[0]
+            if valid_idx.numel() == 0:
+                base_state["has_vision"] = True
+                base_state["last_raw_text_byte_pos"] = None
+                return vision_packet.tokens[:, :0], base_state
+            vis_in = self.project_vision(vision_packet)[:, valid_idx]
+        else:
+            vis_in = self.project_vision(vision_packet)
+
+        start = 0 if "last_byte_pos" not in base_state else int(base_state["last_byte_pos"]) + 1
+        K = vis_in.size(1)
+        vis_pos = torch.arange(start, start + K, device=vis_in.device, dtype=torch.long).unsqueeze(0)
+        out, core_state = _stream_center(center, vis_in, center_state, vis_pos, cum_ratio)
+        new_state = {**base_state, **core_state, "has_vision": True, "last_raw_text_byte_pos": None, "last_raw_audio_meta": None}
+        return out, new_state
+
+    def append_text_to_center(
+        self,
+        center: CentralHybridLM,
+        text_tokens: torch.Tensor,
+        center_state: Optional[Dict[str, Any]] = None,
+        byte_pos: Optional[torch.Tensor] = None,
+        cum_ratio: float = 1.0,
+        *,
+        use_text_adapter: Optional[bool] = None,
+    ) -> Tuple[torch.Tensor, Dict[str, Any]]:
+        """Append a single-row (B=1) text center segment at the current time cursor.
+
+        Preserves inter-call byte gaps for split text segments and matches
+        `forward_center` adapter routing: text-only sessions bypass `adapt_text`
+        unless a vision packet has entered the session (or `use_text_adapter=True`).
+        """
+        if text_tokens.size(0) != 1:
+            raise ValueError("Streaming append expects batch size 1")
+        base_state = dict(center_state) if center_state else {}
+        has_vision = bool(base_state.get("has_vision", False))
+        M = text_tokens.size(1)
+        if M == 0:
+            return text_tokens, base_state
+
+        apply_adapter = has_vision if use_text_adapter is None else bool(use_text_adapter)
+        txt_in = self.adapt_text(text_tokens) if apply_adapter else text_tokens
+
+        prev_raw = base_state.get("last_raw_text_byte_pos")
+        if byte_pos is None:
+            start = 0 if "last_byte_pos" not in base_state else int(base_state["last_byte_pos"]) + 1
+            txt_pos = torch.arange(start, start + M, device=text_tokens.device, dtype=torch.long).unsqueeze(0)
+            next_raw = None
+        else:
+            first_raw = int(byte_pos[0, 0].item())
+            if "last_byte_pos" not in base_state:
+                start = first_raw
+            elif prev_raw is not None:
+                gap = max(1, first_raw - int(prev_raw))
+                start = int(base_state["last_byte_pos"]) + gap
+            else:
+                start = int(base_state["last_byte_pos"]) + 1
+            txt_rel = byte_pos - byte_pos[:, :1]
+            txt_pos = start + txt_rel
+            next_raw = int(byte_pos[0, -1].item())
+
+        out, core_state = _stream_center(center, txt_in, center_state, txt_pos, cum_ratio)
+        new_state = {**base_state, **core_state, "has_vision": has_vision, "last_raw_text_byte_pos": next_raw, "last_raw_audio_meta": None}
+        return out, new_state
+
+
+class _CenterPacketProxy(nn.Module):
+    """Non-invasive proxy wrapping CentralHybridLM only while a VisionPacket is bound."""
+
+    def __init__(self, center: CentralHybridLM, adapter: CentralPrefixAdapter):
+        super().__init__()
+        self.center = center
+        self.adapter = adapter
+        self._active_packet: Optional[VisionPacket] = None
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        valid: torch.Tensor,
+        observed_ids: Optional[torch.Tensor] = None,
+        byte_pos: Optional[torch.Tensor] = None,
+        cum_ratio: float = 1.0,
+    ) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
+        return self.adapter.forward_center(
+            self.center,
+            self._active_packet,
+            x,
+            valid,
+            text_byte_pos=byte_pos,
+            cum_ratio=cum_ratio,
+        )
+
+
+def _locate_center_parent(lm: HierarchicalHNetLM) -> Tuple[nn.Module, str, CentralHybridLM]:
+    mod: nn.Module = lm.body
+    if isinstance(mod, CentralHybridLM):
+        return lm, "body", mod
+    while isinstance(mod, HNetStage):
+        if isinstance(mod.inner, CentralHybridLM):
+            return mod, "inner", mod.inner
+        mod = mod.inner
+    raise TypeError("Could not locate CentralHybridLM inside HierarchicalHNetLM")
+
+
+class VisionHNetLM(nn.Module):
+    """Wraps an existing HierarchicalHNetLM with HiT v0.1 vision without editing model.py."""
+
+    def __init__(self, lm: HierarchicalHNetLM, vision_cfg: Optional[VisionHiTConfig] = None):
+        super().__init__()
+        self.lm = lm
+        center_dim = lm.cfg.center.dim
+        if vision_cfg is None:
+            vision_cfg = VisionHiTConfig(d_lv3=center_dim)
+        elif vision_cfg.d_lv3 != center_dim:
+            raise ValueError(f"vision_cfg.d_lv3 ({vision_cfg.d_lv3}) != lm.cfg.center.dim ({center_dim})")
+        self.vision_cfg = vision_cfg
+        self.vision_encoder = VisionHiTEncoder(vision_cfg)
+        self.prefix_adapter = CentralPrefixAdapter(center_dim, init_scale=vision_cfg.adapter_init_scale)
+
+    def freeze_lm(self) -> None:
+        """Phase-1 freeze: requires_grad=False while preserving autograd graph for vision."""
+        for p in self.lm.parameters():
+            p.requires_grad_(False)
+
+    @contextmanager
+    def _bind_vision_packet(self, packet: Optional[VisionPacket]) -> Iterator[None]:
+        if packet is None:
+            yield
+            return
+        parent, attr, center = _locate_center_parent(self.lm)
+        proxy = _CenterPacketProxy(center, self.prefix_adapter)
+        proxy._active_packet = packet
+        setattr(parent, attr, proxy)
+        try:
+            yield
+        finally:
+            setattr(parent, attr, center)
+
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        target_ids: Optional[torch.Tensor] = None,
+        *,
+        images: Optional[torch.Tensor] = None,
+        vision_packet: Optional[VisionPacket] = None,
+        compute_aux: bool = True,
+        last_token_only: bool = False,
+    ) -> Dict[str, torch.Tensor]:
+        if images is not None and vision_packet is not None:
+            raise ValueError("Pass either images or vision_packet, not both")
+        packet = self.vision_encoder(images) if images is not None else vision_packet
+        with self._bind_vision_packet(packet):
+            out = self.lm(
+                input_ids,
+                target_ids=target_ids,
+                compute_aux=compute_aux,
+                last_token_only=last_token_only,
+            )
+        if packet is not None:
+            out["vision_slot_coords"] = packet.slot_coords
+            out["vision_attn_weights"] = packet.attn_weights
+        return out

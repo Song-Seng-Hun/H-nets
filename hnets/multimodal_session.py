@@ -1,0 +1,309 @@
+"""One-writer multimodal owner, with an explicit central event-position clock.
+
+All differentiable teacher-forced events and streaming events use this same
+dispatch. Native cache-free training is not silently changed to this clock.
+Callers select grad/inference mode, and provide actual observation timestamps.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, asdict
+from threading import RLock
+from uuid import uuid4
+from typing import Callable,Dict,Optional,Sequence,TYPE_CHECKING
+import math
+import torch
+from torch import nn
+
+from .model import HierarchicalHNetLM,HNetStage,RMSNorm,StreamingState,_stream_center
+from .vision_hit import CentralPrefixAdapter,VisionPacket
+from .action_hnet import ActionHNet,ActionHNetConfig
+from .action_codec import ActionState
+if TYPE_CHECKING:
+    from .audio_hnet import AudioCentralAdapter,AudioPacket
+
+
+MODALITIES = ('text', 'vision', 'action', 'audio')
+
+
+class PlatonSlotFusion(nn.Module):
+    """Modal-specific learned PAD/IDLE vectors for compressed Platon-space fusion.
+
+    Shorter compressed modalities are right-padded with their own learned PAD vector
+    (or filled with learned IDLE when explicitly marked idle) instead of zero vectors,
+    then combined additively in the central Lv3 space.
+    """
+    def __init__(self, d_center: int = 1024, *, init_std: float = 0.02, aux_scale: float = 0.1):
+        super().__init__()
+        self.d_center = d_center
+        self.modal_pad = nn.ParameterDict({m: nn.Parameter(torch.randn(d_center) * init_std) for m in MODALITIES})
+        self.modal_idle = nn.ParameterDict({m: nn.Parameter(torch.randn(d_center) * init_std) for m in MODALITIES})
+        self.modal_scale = nn.ParameterDict({
+            m: nn.Parameter(torch.full((d_center,), 1.0 if m == 'text' else float(aux_scale)))
+            for m in MODALITIES
+        })
+        self.norm = RMSNorm(d_center)
+
+    def align_and_fuse(
+        self,
+        streams: Dict[str, Optional[torch.Tensor]],
+        *,
+        target_len: Optional[int] = None,
+        idle_modalities: Sequence[str] = (),
+    ) -> dict:
+        unknown = (set(streams) | set(idle_modalities)) - set(MODALITIES)
+        if unknown:
+            raise ValueError(f'unknown modalities: {sorted(unknown)}')
+        present = {m: t for m, t in streams.items() if t is not None}
+        if not present:
+            raise ValueError('at least one non-empty modal stream required')
+        ref = next(iter(present.values()))
+        if ref.ndim != 3 or ref.size(-1) != self.d_center:
+            raise ValueError(f'expected [B, T, {self.d_center}] tensors')
+        b, dev, dtype = ref.size(0), ref.device, ref.dtype
+        max_len = max(t.size(1) for t in present.values())
+        t_len = max_len if target_len is None else int(target_len)
+        if t_len < max_len or t_len < 1:
+            raise ValueError('target_len must be >= max stream length and >= 1')
+
+        fused = torch.zeros(b, t_len, self.d_center, device=dev, dtype=dtype)
+        presence = {}
+        active_set = set(present) | set(idle_modalities)
+        for m in MODALITIES:
+            if m not in active_set:
+                continue
+            scale = self.modal_scale[m].to(device=dev, dtype=dtype)
+            if m in present:
+                x = present[m]
+                if x.ndim != 3 or x.size(0) != b or x.size(-1) != self.d_center:
+                    raise ValueError(f'modal {m} shape mismatch')
+                cur = x.size(1)
+                if cur < t_len:
+                    pad = self.modal_pad[m].to(device=dev, dtype=dtype).view(1, 1, -1).expand(b, t_len - cur, -1)
+                    aligned = torch.cat([x, pad], dim=1)
+                else:
+                    aligned = x
+                mask = torch.zeros(b, t_len, device=dev, dtype=torch.bool)
+                mask[:, :cur] = True
+                presence[m] = mask
+            else:
+                aligned = self.modal_idle[m].to(device=dev, dtype=dtype).view(1, 1, -1).expand(b, t_len, -1)
+                presence[m] = torch.zeros(b, t_len, device=dev, dtype=torch.bool)
+            fused = fused + aligned * scale
+        return {'tokens': self.norm(fused), 'presence': presence, 'length': t_len}
+
+
+class SessionConflict(ValueError):
+    pass
+
+
+@dataclass(frozen=True)
+class EventStamp:
+    session_epoch: str
+    event_seq: int
+    base_revision: int
+    available_at_ms: int
+    source: str
+    capture_ms: int = 0
+    frame_seq: Optional[int] = None
+    target_version: str = ''
+
+    def __post_init__(self):
+        if not self.session_epoch or not self.source or type(self.event_seq) is not int or type(self.base_revision) is not int or self.event_seq<1 or self.base_revision<0:
+            raise ValueError('invalid event identity')
+        if self.frame_seq is not None and (type(self.frame_seq) is not int or self.frame_seq<0):
+            raise ValueError('frame_seq must be a nonnegative integer')
+        if type(self.available_at_ms) is not int or type(self.capture_ms) is not int or not 0<=self.capture_ms<=self.available_at_ms:
+            raise ValueError('capture/available_at must be causal integer milliseconds')
+
+
+class MultimodalSession:
+    """B=1 session; a central token advances event position by exactly ONE.
+
+    Per-modal byte/frame positions are audit metadata only. central_cum_ratio is
+    fixed for the episode and explicit. This is a mixed-modal adaptation policy,
+    not a promise of unchanged old raw-byte Lattice times after image insertion.
+    Public consume methods serialize and rollback local state on any failure.
+    """
+    def __init__(self,lm: HierarchicalHNetLM,*,vision_adapter: Optional[CentralPrefixAdapter]=None,
+                 action_model: Optional[ActionHNet]=None,audio_adapter: Optional['AudioCentralAdapter']=None,
+                 platon_fusion: Optional[PlatonSlotFusion]=None,
+                 central_cum_ratio: float=1.,max_center_tokens: int=2048,session_epoch: Optional[str]=None):
+        if not math.isfinite(central_cum_ratio) or central_cum_ratio<=0 or type(max_center_tokens) is not int or max_center_tokens<1:
+            raise ValueError('invalid central time policy/budget')
+        self.lm=lm
+        center=lm.body
+        self.depth=0
+        while isinstance(center,HNetStage): self.depth+=1; center=center.inner
+        self.center=center
+        self.vision_adapter=vision_adapter or CentralPrefixAdapter(lm.cfg.center.dim)
+        self.action_model=action_model or ActionHNet(ActionHNetConfig(d_center=lm.cfg.center.dim))
+        self.audio_adapter=audio_adapter
+        self.platon_fusion=platon_fusion or PlatonSlotFusion(lm.cfg.center.dim)
+        self.central_cum_ratio=float(central_cum_ratio)
+        self.max_center_tokens=max_center_tokens
+        self._lock=RLock(); self._active=False
+        self.reset(session_epoch=session_epoch)
+
+    def reset(self,*,session_epoch: Optional[str]=None,base_revision: Optional[int]=None) -> None:
+        """Atomic local episode reset; process-side holds need a separate STOP ack."""
+        with self._lock:
+            if self._active: raise SessionConflict('cannot reset inside an event')
+            if base_revision is not None and base_revision!=self.revision:
+                raise SessionConflict('stale reset revision')
+            self.session_epoch=session_epoch or uuid4().hex
+            self.revision=0; self.event_seq=0; self.last_available_at_ms=-1
+            self.center_state=None; self.text_cache=None; self.last_hidden=None
+            self.last_kind=None; self.session_mode='text'; self.raw_cursors={}
+            self.observations={}; self.frames=set(); self.pending_proposals={}; self.tape=[]
+
+    def stamp(self,available_at_ms: int,*,source: str='host',capture_ms: int=0,
+              frame_seq: Optional[int]=None,target_version: str='') -> EventStamp:
+        with self._lock:
+            return EventStamp(self.session_epoch,self.event_seq+1,self.revision,available_at_ms,source,capture_ms,frame_seq,target_version)
+
+    def note_proposal(self,proposal_id: str,proposal: object) -> None:
+        with self._lock:
+            self.pending_proposals={**self.pending_proposals,proposal_id:proposal}
+
+    def _event(self,stamp: EventStamp,kind: str,work: Callable[[],dict]) -> dict:
+        with self._lock:
+            if self._active: raise SessionConflict('reentrant public event')
+            if stamp.session_epoch!=self.session_epoch or stamp.base_revision!=self.revision or stamp.event_seq!=self.event_seq+1:
+                raise SessionConflict('stale epoch/revision/event sequence')
+            if stamp.available_at_ms<self.last_available_at_ms:
+                raise SessionConflict('available_at moved backwards')
+            names=('center_state','text_cache','last_hidden','last_kind','session_mode','raw_cursors','observations','frames','pending_proposals','tape')
+            before={name:getattr(self,name) for name in names}
+            self._active=True
+            try:
+                result=work()
+                self._mount_leaf()
+                record=dict(asdict(stamp),kind=kind,center_count=0 if self.center_state is None else self.center_state['count'])
+                self.tape=self.tape+[record]
+            except Exception:
+                # Native streaming returns fresh tensors/dicts; restoring references
+                # also restores the outer cache after a mid-event budget failure.
+                for name,value in before.items(): setattr(self,name,value)
+                raise
+            finally:
+                self._active=False
+            self.revision+=1; self.event_seq=stamp.event_seq
+            self.last_available_at_ms=stamp.available_at_ms
+            result['revision']=self.revision
+            return result
+
+    def _mount_leaf(self):
+        if self.text_cache is None or self.text_cache.rows[0] is None: return
+        def mount(old,depth):
+            if depth==0: return self.center_state
+            row=dict(old or {})
+            row['inner']=mount(row.get('inner'),depth-1)
+            return row
+        row=dict(self.text_cache.rows[0])
+        row['body']=mount(row['body'],self.depth)
+        self.text_cache=StreamingState((row,))
+
+    def _append(self,tokens: torch.Tensor,kind: str,metadata: Optional[dict]=None) -> torch.Tensor:
+        if not self._active: raise SessionConflict('central dispatch outside owned event')
+        if tokens.ndim!=3 or tokens.size(0)!=1 or tokens.size(-1)!=self.lm.cfg.center.dim:
+            raise ValueError('central event requires [1,N,Dcenter]')
+        n=tokens.size(1)
+        old=self.center_state or {}
+        count=old.get('count',0)
+        if count+n>self.max_center_tokens: raise SessionConflict('central episode token budget exceeded')
+        if n==0: return tokens
+        pos=torch.arange(count,count+n,device=tokens.device,dtype=torch.long).unsqueeze(0)
+        y,core=_stream_center(self.center,tokens,old,pos,self.central_cum_ratio)
+        self.center_state={**old,**core,**(metadata or {})}
+        self.last_hidden=y[:,-1:]; self.last_kind=kind
+        return y
+
+    def _text_hook(self,center,x,unused_leaf,raw_pos,unused_ratio):
+        if center is not self.center: raise SessionConflict('different central module in native text path')
+        raw=torch.as_tensor(raw_pos,device=x.device).reshape(1,-1)
+        self.raw_cursors={**self.raw_cursors,'text':dict(positions=raw[0].tolist())}
+        has_vision=bool((self.center_state or {}).get('has_vision',False))
+        text=self.vision_adapter.adapt_text(x) if has_vision else x
+        metadata={'last_raw_text_byte_pos':int(raw[0,-1])}
+        out=self._append(text,'text',metadata)
+        return out,self.center_state
+
+    def consume_text(self,input_ids: torch.Tensor,stamp: EventStamp,*,
+                     target_ids: Optional[torch.Tensor]=None,boundary_replay: Optional[dict]=None) -> dict:
+        if input_ids.ndim!=2 or input_ids.size(0)!=1 or input_ids.size(1)==0:
+            raise ValueError('nonempty [1,L] text required')
+        def work():
+            out=self.lm.prefill(input_ids,self.text_cache,target_ids=target_ids,
+                boundary_replay=boundary_replay,central_hook=self._text_hook)
+            self.text_cache=out['cache']
+            return dict(out)
+        return self._event(stamp,'text',work)
+
+    def consume_vision(self,packet: VisionPacket,stamp: EventStamp) -> dict:
+        if packet.tokens.size(0)!=1: raise ValueError('vision batch must be 1')
+        def work():
+            key=(stamp.source,stamp.frame_seq,stamp.target_version)
+            if stamp.frame_seq is not None and key in self.frames:
+                return {'skipped':True,'reason':'duplicate frame'}
+            idx=packet.valid[0].nonzero(as_tuple=True)[0]
+            if not idx.numel(): return {'skipped':True,'reason':'empty vision'}
+            out=self._append(self.vision_adapter.project_vision(packet)[:,idx],'vision',{'has_vision':True})
+            self.session_mode='multimodal'
+            self.observations={**self.observations,'vision':dict(frame_id=packet.frame_id,frame_seq=stamp.frame_seq,target_version=stamp.target_version,source=stamp.source,available_at_ms=stamp.available_at_ms,capture_ms=stamp.capture_ms)}
+            if stamp.frame_seq is not None: self.frames=self.frames|{key}
+            return {'hidden':out,'skipped':False}
+        return self._event(stamp,'vision',work)
+
+    def consume_action(self,state: ActionState,stamp: EventStamp) -> dict:
+        def work():
+            token=self.action_model.state_encoder([state])
+            out=self._append(self.action_model.central_adapter.project(token),'action',{'has_action':True})
+            self.raw_cursors={**self.raw_cursors,'action':dict(cursor_kind=state.cursor_kind,cursor_uv=state.cursor_uv)}
+            self.session_mode='multimodal'
+            return {'hidden':out,'skipped':False}
+        return self._event(stamp,'action',work)
+
+    def consume_audio(self,packet: 'AudioPacket',stamp: EventStamp) -> dict:
+        if self.audio_adapter is None: raise SessionConflict('audio adapter is opt-in')
+        if packet.tokens.size(0)!=1: raise ValueError('audio batch must be 1')
+        def work():
+            idx=packet.valid[0].nonzero(as_tuple=True)[0]
+            if not idx.numel(): return {'skipped':True,'reason':'empty audio'}
+            out=self._append(self.audio_adapter.project_audio(packet)[:,idx],'audio',{'has_audio':True})
+            raw=dict(positions=packet.frame_positions[0,idx].tolist(),frame_ms=packet.frame_ms,
+                     source=packet.source_id,utterance_id=packet.utterance_id,status=packet.status)
+            self.raw_cursors={**self.raw_cursors,'audio':raw}
+            self.session_mode='multimodal'
+            return {'hidden':out,'skipped':False}
+        return self._event(stamp,'audio',work)
+
+    def consume_aligned_slot(
+        self,
+        streams: Dict[str, Optional[torch.Tensor]],
+        stamp: EventStamp,
+        *,
+        target_len: Optional[int] = None,
+        idle_modalities: Sequence[str] = (),
+    ) -> dict:
+        """Align compressed modal streams with learned per-modal PAD/IDLE vectors and append."""
+        def work():
+            fused = self.platon_fusion.align_and_fuse(streams, target_len=target_len, idle_modalities=idle_modalities)
+            if fused['tokens'].size(0) != 1:
+                raise ValueError('session batch must be 1')
+            meta = {f'has_{m}': True for m, t in streams.items() if t is not None and m != 'text'}
+            out = self._append(fused['tokens'], 'aligned_slot', meta)
+            if meta or idle_modalities:
+                self.session_mode = 'multimodal'
+            return {'hidden': out, 'presence': fused['presence'], 'length': fused['length'], 'skipped': False}
+        return self._event(stamp, 'aligned_slot', work)
+
+    def action_readout(self) -> torch.Tensor:
+        """Exact hand readout: central hidden AFTER latest action-state ingest.
+
+        Reading never inserts PAD/IDLE. Input presence is explicit via consume_action
+        with ActionState(kind=...). There is no automatic asynchronous PAD event.
+        """
+        with self._lock:
+            if self.last_kind!='action' or self.last_hidden is None:
+                raise SessionConflict('action readout requires latest action-state event')
+            return self.last_hidden

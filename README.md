@@ -176,3 +176,8 @@ print(res["formatted"])
 ## License
 
 This project is licensed under the [Apache License 2.0](LICENSE).
+
+### Independent Implementation & Disclaimer
+- This repository is an independent, clean-room pure-PyTorch implementation inspired by publicly available research papers (including H-Net, Gated DeltaNet-2 / Stable GDN-2, Memory Mosaics, DepthAttnRes, and NorMuon).
+- It does not copy or include source code or pretrained weights from the respective official repositories (which may carry different licenses, such as MIT, Apache-2.0, or non-commercial research licenses).
+- Provided "as is" under Apache-2.0 without warranty; users are responsible for verifying any third-party patents or compliance requirements for their intended (including commercial) use.
