@@ -18,20 +18,22 @@ Pure-PyTorch **N-level hierarchical UTF-8 byte-level language model** (tokenizer
   - **Experimental Pretrained Center (`hnets/qwen35_center.py`)**: Pure-PyTorch `Qwen3.5-0.8B-Base` center stack with exact FP32/FP16 parity (`max diff = 0` vs `transformers 5.3.0`), function-preserving GDN-2 (`delta_gamma=0`), and zero-init `HorizontalLatticeStream`.
   - **N-Level Streaming Cache & Bulk Prefill (`StreamingState`, `prefill`, `step`)**: Zero-new-parameter incremental cache threading GDN-2 states/conv/key-shift, Attention KV/RoPE/V-blend pending, Lattice raw states, and N-level Router/Dechunk states, with parallel bulk segment prefill.
   - **UTF-8 Safe Generation (`generate`)**: Built-in RFC 3629 UTF-8 grammar DFA (`utf8_safe=True`), budget-aware character-boundary termination (blocks invalid bytes, `BOS`/`MASK`, and mid-character truncation), plus opt-in `min_p` sampling (`min_p=0.0` default).
+  - **Multimodal & Agent Extensions (v0.1)**: Pure-PyTorch **`VisionHiT`** (`hnets/vision_hit.py`), **`AudioHNet`** (`hnets/audio_hnet.py`), **`ActionHNet`** (`hnets/action_hnet.py`), **`PlatonSlotFusion` + `MultimodalSession`** (`hnets/multimodal_session.py`), 63-channel relative **`action_codec` / `VirtualExecutor` handover** (`hnets/action_codec.py`, `hnets/action_handover.py`), and a procedural 256×256 **`SyntheticUIEnv`** benchmark (`hnets/synthetic_ui.py`).
+  - **Companion Data & Runtime Pipeline**: Capture, compressed video/Parquet datasets, replay, and OS execution are maintained in the companion repository **[`leGamer`](https://github.com/Song-Seng-Hun/leGamer)** (`H-nets` owns the pure-PyTorch multimodal model architecture).
 
 ---
 
-## Training Results (Updated 2026-12-01)
+## Training Results (Updated 2026-12-02)
 
-| Stage / Run | Model | Hardware & Recipe | Steps | Best Short-Probe Eval (`mean`) | Peak VRAM | Status |
+| Stage / Run | Model | Hardware & Recipe | Steps | Best Eval (`mean`) | Peak VRAM | Status |
 | :--- | :--- | :--- | :---: | :---: | :---: | :--- |
 | Stage 1 (L1 Pre-align) | `L1_prealign_384` (17.46M) | RTX 2060 6GB (`L=512`) | 6,000 / 6,000 | `2.0614` (`ko 1.49 / en 2.23 / ja 1.27 / code 3.26`) | 2.02 GB | Completed |
 | Stage 2 (Progressive 2L) | `2L_110M` (115.17M) | RTX 2060 6GB (`L=512`) | 5,000 / 5,000 | `1.8867` (`ko 1.39 / en 2.06 / ja 1.16 / code 2.94`) | 6.16 GB | Completed (0 skips) |
 | Exp: Qwen3.5 8L Slice | `2L_Qwen35_8L_split` (179.18M) | RTX 2060 6GB (`B2/a2/L512`) | 5,000 / 5,000 | `2.0246` (`ko 1.46 / en 2.22 / ja 1.20 / code 3.22`) | 2.79 GiB | Archived (0 skips; pure 2L outperformed) |
-| **Stage 3 (Progressive 3L)** | **`3L_150M_384`** (150.49M, SVD + DepthAttnRes) | Colab T4 15GB (`B4/a2/L2048`, ckpt OFF) | 1,000 / 5,000 | **`1.8641`** @ step 800 (`ko 1.42 / en 2.07 / ja 1.09 / code 2.88`; step 1k `1.8879`) | 12.20 GiB | In Progress (56 min for 1k; continuing) |
+| **Stage 3 (Progressive 3L)** | **`3L_150M_384`** (150.49M, SVD + DepthAttnRes) | Colab T4 (`0→1k`, `B4/a2/L2048`) → RTX 2060 6GB (`1k→5k`, `B1/a4/L1024`, ckpt ON) | **5,000 / 5,000** | **`1.8452`** fixed eval @ `step_05000.pt` (short-probe best `1.8641` @ step 800) | 12.20 GiB (T4) / **3.68 GiB** (local 6GB) | **Completed** (4,996 updates / 4 skips; selected text base) |
 
 > - **Stage 2 (`2L_110M`)**: During WSD cosine decay (steps 3,750–5,000), held-out eval dropped from `1.9904` (step 3,500) to `1.8867` (step 5,000).
-> - **Stage 3 (`3L_150M_384`)**: SVD bridge transplant preserved 2L alignment (`3.1526` random → `1.9083` Step-0), surpassing `2L_110M` best (`1.8867`) within 400 steps (`1.8760`) and hitting **`1.8641`** at step 800 while still in the WSD stable plateau (decay scheduled for steps 3,750–5,000).
+> - **Stage 3 (`3L_150M_384`)**: SVD bridge transplant preserved 2L alignment (`3.1526` random → `1.9083` Step-0), surpassed `2L_110M` best (`1.8867`) within 400 steps (`1.8760`), and completed all 5,000 steps via T4 → local 6GB relay (`step_05000.pt` fixed eval **`1.8452`**) as the official text base for multimodal experiments.
 
 ### 3-Level Hierarchical Chunking Samples (`3L_150M_384` @ step 1,000, `temp=0.8`, tokenizer-free)
 > Separate `L1` (`r ≈ 0.25`) and `L2` (`r ≈ 0.33` of L1) boundaries on actual step-1,000 generations. Note: total 3L data seen so far is ~16.4 MB across `ko/en/ja`, so semantic coherence is still in an early stage while L1 learns syllable/word splits and L2 begins grouping multi-word phrases.
@@ -88,7 +90,20 @@ H-nets/
 │   ├── __init__.py
 │   ├── model.py              # Recursive N-level H-Net x Stable GDN-2 + WP v7 + --test suite
 │   ├── optim.py              # NorMuon + Momentum Warmup + Cautious WD + WSD schedule
-│   └── qwen35_center.py      # Experimental Qwen3.5-0.8B-Base center + function-preserving GDN-2 & Lattice
+│   ├── qwen35_center.py      # Experimental Qwen3.5-0.8B-Base center + function-preserving GDN-2 & Lattice
+│   ├── vision_hit.py         # VisionHiT hierarchical vision encoder (v0.1)
+│   ├── audio_hnet.py         # AudioHNet hierarchical audio encoder (v0.1)
+│   ├── action_hnet.py        # ActionHNet relative action decoder head (v0.1)
+│   ├── action_codec.py       # 63-channel relative action codec & state contracts
+│   ├── action_handover.py    # VirtualExecutor & safe handover contracts
+│   ├── multimodal_session.py # PlatonSlotFusion & MultimodalSession orchestration
+│   └── synthetic_ui.py       # Procedural 256x256 SyntheticUIEnv & OracleRelativePolicy
+├── tests/
+│   ├── test_vision_hit.py
+│   ├── test_audio_hnet.py
+│   ├── test_action_hnet.py
+│   ├── test_multimodal_session.py
+│   └── test_synthetic_ui.py
 ├── scripts/
 │   ├── train_l1.py           # Local 6GB GPU Level-1 pre-alignment (L1_prealign_384, 17.46M)
 │   ├── train_l2.py           # Local 6GB GPU progressive growing (2L_110M, 115.17M)
@@ -103,9 +118,10 @@ H-nets/
 
 ## Quick Start
 
-### 1. Run Built-In Verification Suite
+### 1. Run Built-In & Multimodal Verification Suites
 ```bash
 python hnets/model.py --test
+python -m unittest discover -s tests -v
 ```
 
 ### 2. Local Progressive Training (6GB GPU)
