@@ -1,3 +1,10 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/banner-dark.svg">
+    <img src="assets/banner-light.svg" width="640" alt="픽셀 아트 배너: 왼쪽 TEXT IN 상자의 hello world 글자가 한 글자씩 작은 UTF-8 바이트 타일(68, 65, 6C …)로 쪼개져 오른쪽 BYTES 줄로 흘러 들어갑니다. 동적 청킹이 노란 경계선을 긋고 바이트를 청크별 색으로 묶으면, 청크가 블록이 되어 L1(he, llo, wo, rld)로 올라가고, L2에서 hello와 world로 합쳐지고, L3에서 hello world 하나가 됩니다. 그다음 계층을 L3, L2, L1 순서로 거꾸로 내려오며 바이트 타일이 하나씩 노랗게 깜빡이고, 오른쪽 TEXT OUT 상자에 hello world가 다시 조립되어 OK가 뜬 뒤 처음으로 돌아갑니다.">
+  </picture>
+</p>
+
 # H-nets — Hierarchical Byte-Level LM (H-Net × Stable GDN-2)
 
 Pure-PyTorch **N-level hierarchical UTF-8 byte-level language model** (tokenizer-free, `vocab=258`) combining dynamic chunking (**H-Net**) with **Stable Gated DeltaNet-2 (GDN-2)**, **GQA Gated Attention**, **Weight Programming (WP v7)**, and **NorMuon + WSD** — designed to train cleanly even on a single **6GB consumer GPU** via progressive growing (`L1 → 2L → 3L`).
