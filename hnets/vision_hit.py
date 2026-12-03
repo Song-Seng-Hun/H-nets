@@ -658,6 +658,7 @@ class CentralPrefixAdapter(nn.Module):
         vision_packet: VisionPacket,
         center_state: Optional[Dict[str, Any]] = None,
         cum_ratio: float = 1.0,
+        *, graph_runner=None,
     ) -> Tuple[torch.Tensor, Dict[str, Any]]:
         """Append a single-row (B=1) VisionPacket at the current time cursor."""
         if vision_packet.tokens.size(0) != 1:
@@ -676,7 +677,7 @@ class CentralPrefixAdapter(nn.Module):
         start = 0 if "last_byte_pos" not in base_state else int(base_state["last_byte_pos"]) + 1
         K = vis_in.size(1)
         vis_pos = torch.arange(start, start + K, device=vis_in.device, dtype=torch.long).unsqueeze(0)
-        out, core_state = _stream_center(center, vis_in, center_state, vis_pos, cum_ratio)
+        out, core_state = _stream_center(center, vis_in, center_state, vis_pos, cum_ratio, graph_runner=graph_runner)
         new_state = {**base_state, **core_state, "has_vision": True, "last_raw_text_byte_pos": None, "last_raw_audio_meta": None}
         return out, new_state
 
@@ -688,7 +689,7 @@ class CentralPrefixAdapter(nn.Module):
         byte_pos: Optional[torch.Tensor] = None,
         cum_ratio: float = 1.0,
         *,
-        use_text_adapter: Optional[bool] = None,
+        use_text_adapter: Optional[bool] = None, graph_runner=None,
     ) -> Tuple[torch.Tensor, Dict[str, Any]]:
         """Append a single-row (B=1) text center segment at the current time cursor.
 
@@ -725,7 +726,7 @@ class CentralPrefixAdapter(nn.Module):
             txt_pos = start + txt_rel
             next_raw = int(byte_pos[0, -1].item())
 
-        out, core_state = _stream_center(center, txt_in, center_state, txt_pos, cum_ratio)
+        out, core_state = _stream_center(center, txt_in, center_state, txt_pos, cum_ratio, graph_runner=graph_runner)
         new_state = {**base_state, **core_state, "has_vision": has_vision, "last_raw_text_byte_pos": next_raw, "last_raw_audio_meta": None}
         return out, new_state
 

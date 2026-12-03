@@ -127,7 +127,8 @@ class MultimodalSession:
     def __init__(self,lm: HierarchicalHNetLM,*,vision_adapter: Optional[CentralPrefixAdapter]=None,
                  action_model: Optional[ActionHNet]=None,audio_adapter: Optional['AudioCentralAdapter']=None,
                  platon_fusion: Optional[PlatonSlotFusion]=None,
-                 central_cum_ratio: float=1.,max_center_tokens: int=2048,session_epoch: Optional[str]=None):
+                 central_cum_ratio: float=1.,max_center_tokens: int=2048,session_epoch: Optional[str]=None,
+                 use_cuda_graph: bool=False,max_graph_entries: int=32,rolling_window: bool=False):
         if not math.isfinite(central_cum_ratio) or central_cum_ratio<=0 or type(max_center_tokens) is not int or max_center_tokens<1:
             raise ValueError('invalid central time policy/budget')
         self.lm=lm
@@ -141,6 +142,8 @@ class MultimodalSession:
         self.platon_fusion=platon_fusion or PlatonSlotFusion(lm.cfg.center.dim)
         self.central_cum_ratio=float(central_cum_ratio)
         self.max_center_tokens=max_center_tokens
+        self.rolling_window=rolling_window
+        self.graph_runner=center.create_cuda_graph_runner(max_graph_entries=max_graph_entries,max_center_tokens=max_center_tokens if rolling_window else None) if use_cuda_graph else None
         self._lock=RLock(); self._active=False
         self.reset(session_epoch=session_epoch)
 
@@ -150,11 +153,15 @@ class MultimodalSession:
             if self._active: raise SessionConflict('cannot reset inside an event')
             if base_revision is not None and base_revision!=self.revision:
                 raise SessionConflict('stale reset revision')
+            self.clear_cuda_graphs()
             self.session_epoch=session_epoch or uuid4().hex
             self.revision=0; self.event_seq=0; self.last_available_at_ms=-1
             self.center_state=None; self.text_cache=None; self.last_hidden=None
             self.last_kind=None; self.session_mode='text'; self.raw_cursors={}
             self.observations={}; self.frames=set(); self.pending_proposals={}; self.tape=[]
+
+    def clear_cuda_graphs(self):
+        if self.graph_runner is not None: self.graph_runner.clear()
 
     def stamp(self,available_at_ms: int,*,source: str='host',capture_ms: int=0,
               frame_seq: Optional[int]=None,target_version: str='') -> EventStamp:
@@ -180,6 +187,7 @@ class MultimodalSession:
                 self._mount_leaf()
                 record=dict(asdict(stamp),kind=kind,center_count=0 if self.center_state is None else self.center_state['count'])
                 self.tape=self.tape+[record]
+                if self.rolling_window: self.tape=self.tape[-self.max_center_tokens:]
             except Exception:
                 # Native streaming returns fresh tensors/dicts; restoring references
                 # also restores the outer cache after a mid-event budget failure.
@@ -208,13 +216,30 @@ class MultimodalSession:
         if tokens.ndim!=3 or tokens.size(0)!=1 or tokens.size(-1)!=self.lm.cfg.center.dim:
             raise ValueError('central event requires [1,N,Dcenter]')
         n=tokens.size(1)
-        old=self.center_state or {}
-        count=old.get('count',0)
-        if count+n>self.max_center_tokens: raise SessionConflict('central episode token budget exceeded')
+        old=dict(self.center_state or {})
+        count=old.get('count',0);total=old.get('total_count',count)
+        if not self.rolling_window and count+n>self.max_center_tokens: raise SessionConflict('central episode token budget exceeded')
+        if self.rolling_window:
+            if n>self.max_center_tokens: raise SessionConflict('single event exceeds center budget')
+            drop=max(0,count+n-self.max_center_tokens)
+            if drop:
+                blocks=[]
+                for block in old.get('blocks',()):
+                    block=dict(block);mix=dict(block['mix'])
+                    if 'k' in mix:
+                        key=mix['k'][:,:,drop:];half=key.shape[-1]//2
+                        angle=-drop*10000.**(-torch.arange(half,device=key.device,dtype=torch.float32)/half)
+                        left,right=key.float().chunk(2,-1)
+                        mix['k']=torch.cat([left*angle.cos()-right*angle.sin(),left*angle.sin()+right*angle.cos()],-1).to(key.dtype)
+                        mix['v']=mix['v'][:,:,drop:].clone();mix['rope_offset']=key.size(2)
+                        if not key.size(2):mix.pop('pending_v',None)
+                    block['mix']=mix;blocks.append(block)
+                old['blocks']=tuple(blocks);old['count']=count-drop
         if n==0: return tokens
-        pos=torch.arange(count,count+n,device=tokens.device,dtype=torch.long).unsqueeze(0)
-        y,core=_stream_center(self.center,tokens,old,pos,self.central_cum_ratio)
+        pos=torch.arange(total,total+n,device=tokens.device,dtype=torch.long).unsqueeze(0)
+        y,core=_stream_center(self.center,tokens,old,pos,self.central_cum_ratio,graph_runner=self.graph_runner)
         self.center_state={**old,**core,**(metadata or {})}
+        if self.rolling_window: self.center_state['total_count']=total+n
         self.last_hidden=y[:,-1:]; self.last_kind=kind
         return y
 

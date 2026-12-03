@@ -1249,7 +1249,22 @@ def _run_gdn_stack(
 
 
 class CentralHybridLM(nn.Module):
-    """Innermost central LM: arbitrary sequence of GDN-2 ('G') and Full Causal Attn ('A') blocks."""
+    """Innermost central LM: GDN-2 and Full Causal Attention blocks."""
+    def create_cuda_graph_runner(self, *, max_graph_entries=32, max_center_tokens=None):
+        """Caller-owned inference cache; pass it explicitly to streaming methods."""
+        from .stream_accel import CenterGraphRunner
+        return CenterGraphRunner(self, max_graph_entries=max_graph_entries, max_center_tokens=max_center_tokens)
+
+    def clear_cuda_graphs(self):
+        for runner in tuple(getattr(self, '_cuda_graph_runners', ())): runner.clear()
+
+    def _apply(self, fn, recurse=True):
+        self.clear_cuda_graphs()
+        result = super()._apply(fn, recurse=recurse)
+        stream = getattr(self, '_cuda_graph_capture_stream', None)
+        if stream is not None and stream.device != next(self.parameters()).device:
+            self._cuda_graph_capture_stream = None
+        return result
 
     def __init__(self, spec: CenterSpec, cfg: HierarchicalHNetConfig):
         super().__init__()
@@ -1758,7 +1773,24 @@ def _stream_stack(x, blocks, attnres, states):
     return history[-1], tuple(new)
 
 
-def _stream_center(m: CentralHybridLM, x, state, byte_pos, cum_ratio):
+def _center_depth(m, i, history, x, M, valid):
+    if m.ldm is not None: return m.ldm[i].read(x, M)
+    return m.attnres[i](history, valid=valid) if m.attnres is not None else history[-1]
+
+
+def _center_layer(m, i, history, x, M, P, old, v0, dt_norm, valid, h_override=None):
+    h = _center_depth(m, i, history, x, M, valid) if h_override is None else h_override
+    lat = m.lattice[i] if m.lattice is not None else None
+    out, vr, bs = _stream_block(m.blocks[i], h, old, v0, lat, dt_norm)
+    if m.ldm is not None:
+        delta = out - h
+        x = x + delta
+        if m.ldm[i].has_write: M, P = m.ldm[i].write(delta, M, P, valid=valid)
+    return out, vr, bs, x, M, P
+
+
+def _stream_center(m: CentralHybridLM, x, state, byte_pos, cum_ratio, *, graph_runner=None):
+    if graph_runner is not None: graph_runner.validate(m, x)
     s = state or {}
     valid = torch.ones(x.shape[:2], dtype=torch.bool, device=x.device)
     positions = torch.as_tensor(byte_pos, device=x.device, dtype=torch.long).reshape(1, -1)
@@ -1766,26 +1798,26 @@ def _stream_center(m: CentralHybridLM, x, state, byte_pos, cum_ratio):
     dt = (positions - torch.cat([previous, positions[:, :-1]], dim=1)).float().clamp_min(1.)
     dt_norm = torch.log1p(dt) / math.log1p(1 / max(cum_ratio, 1e-4))
     states, new, v0, history = s.get('blocks'), [], None, [x]
+    M = P = None
     if m.ldm is not None:
         slots = m.spec.ldm_slots
         M = x.new_zeros(*x.shape, slots, dtype=torch.float32)
         P = torch.eye(slots, device=x.device).view(1, 1, slots, slots).expand(x.size(0), x.size(1), slots, slots).clone()
-    for i, (sym, block) in enumerate(zip(m.symbols, m.blocks)):
-        lat = m.lattice[i] if m.lattice is not None else None
-        if m.ldm is not None:
-            h = m.ldm[i].read(x, M)
-        else:
-            h = m.attnres[i](history, valid=valid) if m.attnres is not None else history[-1]
-        out, vr, bs = _stream_block(block, h, states[i] if states else None, v0, lat, dt_norm)
-        if sym == 'G' and v0 is None:
-            v0 = vr
-        if m.ldm is not None:
-            delta = out - h
-            x = x + delta
-            if m.ldm[i].has_write:
-                M, P = m.ldm[i].write(delta, M, P, valid=valid)
-        else:
-            history.append(out)
+    for i, sym in enumerate(m.symbols):
+        old = states[i] if states else None
+        args = (tuple(history), x, M, P, old, v0, dt_norm, valid)
+        fn = lambda *args, i=i: _center_layer(m, i, *args)
+        stable = sym == 'G' or (graph_runner is not None and graph_runner.max_center_tokens == s.get('count', 0) + x.size(1))
+        if graph_runner is not None and stable and old is not None:
+            out, vr, bs, x, M, P = graph_runner.run(('layer', i), fn, args)
+        elif graph_runner is not None and sym != 'G' and (m.attnres is not None or m.ldm is not None):
+            depth_args = (tuple(history), x, M, valid)
+            depth = lambda *args, i=i: _center_depth(m, i, *args)
+            h = graph_runner.run(('depth', i), depth, depth_args)
+            out, vr, bs, x, M, P = _center_layer(m, i, *args, h_override=h)
+        else: out, vr, bs, x, M, P = fn(*args)
+        if sym == 'G' and v0 is None: v0 = vr
+        if m.ldm is None: history.append(out)
         new.append(bs)
     return m.out_norm(x if m.ldm is not None else history[-1]), {'blocks': tuple(new), 'last_byte_pos': int(positions[0, -1]), 'count': s.get('count', 0) + x.size(1)}
 
@@ -1910,6 +1942,15 @@ class HierarchicalHNetLM(nn.Module):
             if isinstance(block, (GDN2Block, CausalAttnBlock)):
                 block.use_grad_checkpoint = cfg.use_grad_checkpoint
 
+    def create_cuda_graph_runner(self, **kwargs):
+        center = self.body
+        while isinstance(center, HNetStage): center = center.inner
+        return center.create_cuda_graph_runner(**kwargs)
+
+    def clear_cuda_graphs(self):
+        for module in self.modules():
+            if isinstance(module, CentralHybridLM): module.clear_cuda_graphs()
+
     def forward(
         self,
         input_ids: torch.Tensor,
@@ -1986,7 +2027,7 @@ class HierarchicalHNetLM(nn.Module):
         boundary_replay: Optional[Dict[int, torch.Tensor]] = None, return_trace: bool = False,
         target_ids: Optional[torch.Tensor] = None, last_token_only: bool = False,
         bulk: bool = False,
-        central_hook=None,
+        central_hook=None, use_cuda_graph: bool = False, graph_runner=None,
     ) -> Dict[str, torch.Tensor]:
         """Consume new bytes only; caches contain full KV history, not a bounded memory.
 
@@ -1997,6 +2038,16 @@ class HierarchicalHNetLM(nn.Module):
         if input_ids.ndim != 2:
             raise ValueError('input_ids must have shape (batch, length)')
         B, L = input_ids.shape
+        if use_cuda_graph:
+            if graph_runner is None: raise ValueError('use_cuda_graph requires a caller-owned graph_runner')
+            if central_hook is not None: raise ValueError('choose graph_runner or central_hook')
+            center = self.body
+            while isinstance(center, HNetStage): center = center.inner
+            graph_runner.validate(center, input_ids)
+            if self.training: raise RuntimeError('CUDA graphs require eval')
+            if reset_mask is not None and bool(reset_mask.any()): graph_runner.clear()
+            central_hook = graph_runner
+        elif graph_runner is not None: raise ValueError('graph_runner requires use_cuda_graph=True')
         if cache is not None and len(cache.rows) != B:
             raise ValueError('cache batch size differs; pass a new cache or reorder rows explicitly')
         if valid_mask is None:
@@ -2058,11 +2109,12 @@ class HierarchicalHNetLM(nn.Module):
         *, valid_mask: Optional[torch.Tensor] = None, reset_mask: Optional[torch.Tensor] = None,
         boundary_replay: Optional[Dict[int, torch.Tensor]] = None, return_trace: bool = False,
         target_ids: Optional[torch.Tensor] = None, last_token_only: bool = False,
+        use_cuda_graph: bool = False, graph_runner=None,
     ) -> Dict[str, torch.Tensor]:
         """Serial event reference; step and bulk prefill share the same kernels."""
         return self._forward_stream(input_ids, cache, valid_mask=valid_mask, reset_mask=reset_mask,
                                     boundary_replay=boundary_replay, return_trace=return_trace,
-                                    target_ids=target_ids, last_token_only=last_token_only)
+                                    target_ids=target_ids, last_token_only=last_token_only, use_cuda_graph=use_cuda_graph, graph_runner=graph_runner)
 
     def prefill(self, input_ids: torch.Tensor, cache: Optional[StreamingState] = None, **kwargs):
         """Consume a fresh or continuation segment in bulk, compacting valid rows.
@@ -2082,6 +2134,7 @@ class HierarchicalHNetLM(nn.Module):
         self, prompt_ids: torch.Tensor, max_new_tokens: int = 32,
         temperature: float = 0.8, *, use_cache: bool = False,
         utf8_safe: bool = True, min_p: float = 0.0,
+        use_cuda_graph: bool = False, graph_runner=None,
     ) -> torch.Tensor:
         """Generate bytes; UTF-8 safety and min-p apply only to sampling.
 
@@ -2097,6 +2150,8 @@ class HierarchicalHNetLM(nn.Module):
             raise ValueError('max_new_tokens must be a nonnegative integer')
         if not math.isfinite(temperature) or not 0.0 <= min_p <= 1.0:
             raise ValueError('temperature must be finite and min_p must be in [0, 1]')
+        if use_cuda_graph and (self.training or not use_cache):
+            raise RuntimeError('CUDA graph generation requires eval and use_cache=True')
         was_training = self.training
         try:
             self.eval()
@@ -2112,7 +2167,7 @@ class HierarchicalHNetLM(nn.Module):
                             next_state = _utf8_advance((0, 0x80, 0xbf), token)
                         state = next_state if next_state is not None else (0, 0x80, 0xbf)
                     states.append(state if state[0] <= max_new_tokens else (0, 0x80, 0xbf))
-            cached = self.prefill(ids, last_token_only=True) if use_cache and max_new_tokens > 0 else None
+            cached = self.prefill(ids, last_token_only=True, use_cuda_graph=use_cuda_graph, graph_runner=graph_runner) if use_cache and max_new_tokens > 0 else None
             for i in range(max_new_tokens):
                 logits = (cached if use_cache else self(ids, compute_aux=False, last_token_only=True))['logits'][:, -1]
                 nxt = _sample_generation(logits, temperature, min_p, states, max_new_tokens - i)
@@ -2120,7 +2175,7 @@ class HierarchicalHNetLM(nn.Module):
                 if states is not None:
                     states = [_utf8_advance(state, token) for state, token in zip(states, nxt.flatten().tolist())]
                 if use_cache and i + 1 < max_new_tokens:
-                    cached = self.step(nxt, cached['cache'], last_token_only=True)
+                    cached = self.step(nxt, cached['cache'], last_token_only=True, use_cuda_graph=use_cuda_graph, graph_runner=graph_runner)
             return ids
         finally:
             self.train(was_training)

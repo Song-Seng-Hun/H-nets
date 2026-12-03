@@ -785,6 +785,7 @@ class AudioCentralAdapter(nn.Module):
         packet: AudioPacket,
         center_state: Optional[Dict[str, Any]] = None,
         cum_ratio: float = 0.1,
+        *, graph_runner=None,
     ) -> Tuple[torch.Tensor, Dict[str, Any]]:
         """Append a single-row (B=1) AudioPacket, preserving inter-packet frame gaps and session metadata."""
         if packet.tokens.size(0) != 1:
@@ -817,7 +818,7 @@ class AudioCentralAdapter(nn.Module):
         rel_pos = raw_pos - raw_pos[:, :1]
         aud_pos = start + rel_pos
 
-        out, core_state = _stream_center(center, aud_in, center_state, aud_pos, cum_ratio)
+        out, core_state = _stream_center(center, aud_in, center_state, aud_pos, cum_ratio, graph_runner=graph_runner)
         new_state = {
             **base_state,
             **core_state,

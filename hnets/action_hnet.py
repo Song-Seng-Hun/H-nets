@@ -109,13 +109,13 @@ class ActionCentralAdapter(nn.Module):
         valid=torch.ones(x.shape[:2],device=x.device,dtype=torch.bool)
         return center(x,valid=valid,byte_pos=pos,cum_ratio=cum_ratio)[0]
 
-    def append_action_to_center(self, center, tokens, center_state=None, *, cum_ratio=1.):
+    def append_action_to_center(self, center, tokens, center_state=None, *, cum_ratio=1., graph_runner=None):
         if tokens.ndim!=3 or tokens.size(0)!=1: raise ValueError('Append requires B=1')
         state=dict(center_state or {})
         if tokens.size(1)==0: return tokens,state
         start=state.get('last_byte_pos',-1)+1
         pos=torch.arange(start,start+tokens.size(1),device=tokens.device).unsqueeze(0)
-        y,core=_stream_center(center,self.project(tokens),state,pos,cum_ratio)
+        y,core=_stream_center(center,self.project(tokens),state,pos,cum_ratio,graph_runner=graph_runner)
         state.update(core)
         state['has_action']=True
         return y,state
@@ -144,7 +144,7 @@ class ActionTrajectoryDecoder(nn.Module):
         self.text_head=nn.Linear(h,1)
         self.register_buffer('motion_values',torch.tensor(MOTION.values,dtype=torch.float32))
 
-    def forward(self, central, state_token, states, valid_steps=None):
+    def forward(self, central, state_token, states, valid_steps=None, *, decode_steps=None):
         b=central.size(0); cfg=self.cfg; H=cfg.horizon
         if central.shape!=(b,1,cfg.d_center) or state_token.shape!=central.shape or len(states)!=b:
             raise ValueError('one central chunk and ActionState per batch row required')
@@ -152,6 +152,9 @@ class ActionTrajectoryDecoder(nn.Module):
         if valid_steps is None: valid_steps=torch.ones(b,H,device=dev,dtype=torch.bool)
         if valid_steps.shape!=(b,H) or valid_steps.dtype!=torch.bool:
             raise ValueError('valid_steps must be bool [B,H]')
+        if decode_steps is not None:
+            if type(decode_steps) is not int or not 1<=decode_steps<=H: raise ValueError('invalid decode prefix')
+            H=decode_steps;valid_steps=valid_steps[:,:H]
         held=torch.tensor([s.held for s in states],device=dev,dtype=torch.bool)
         owned=torch.tensor([s.owned for s in states],device=dev,dtype=torch.bool)
         pending=torch.tensor([s.pending_tap for s in states],device=dev,dtype=torch.bool)
@@ -237,8 +240,8 @@ class ActionHNet(nn.Module):
         self.central_adapter=ActionCentralAdapter(self.cfg.d_center)
         self.decoder=ActionTrajectoryDecoder(self.cfg)
 
-    def forward(self, central, states, valid_steps=None):
-        return self.decoder(central,self.state_encoder(states),states,valid_steps)
+    def forward(self, central, states, valid_steps=None, *, decode_steps=None):
+        return self.decoder(central,self.state_encoder(states),states,valid_steps,decode_steps=decode_steps)
 
     def compute_action_losses(self, central, states, targets, *, valid_steps=None):
         out=self(central,states,valid_steps)
@@ -278,20 +281,29 @@ class ActionHNet(nn.Module):
 
     @torch.no_grad()
     def generate_action_chunk(self, central, states, *, commit_prefix=None, valid_steps=None,
-                              compile_program=False, prepared_text=None, bindings=None,virtual_executors=None):
+                              compile_program=False, prepared_text=None, bindings=None,virtual_executors=None, first_step_only=False):
+        """Generate the native full horizon by default.
+        first_step_only with commit_prefix=1 returns prefix-sized tensors/chunks.
+        Text-ready rows use the full rollout to preserve future payload checks.
+        """
         for values in (prepared_text,bindings,virtual_executors):
             if values is not None and len(values)!=len(states): raise ValueError('per-row metadata size mismatch')
-        out=self(central,states,valid_steps)
+        if first_step_only and commit_prefix!=1: raise ValueError('first_step_only requires commit_prefix=1')
+        # Prefix-only tensors/chunk are opt-in. Text-ready rows retain the full
+        # native rollout so future payload validation cannot be skipped.
+        prefix=first_step_only and not any(s.text_ready and s.text_focus and not s.ime_preedit for s in states)
+        out=self(central,states,valid_steps,decode_steps=1 if prefix else None)
+        H=out['valid_steps'].size(1)
         k=self.cfg.horizon if commit_prefix is None else commit_prefix
         if type(k) is not int or not 1<=k<=self.cfg.horizon: raise ValueError('invalid commit prefix')
-        out['commit_mask']=out['valid_steps'] & (torch.arange(self.cfg.horizon,device=central.device)<k)
+        out['commit_mask']=out['valid_steps'] & (torch.arange(H,device=central.device)<k)
         chunks=[]; programs=[]
         for row,s in enumerate(states):
             meta=dict(bindings[row]) if bindings is not None else {}
             start=meta.get('start_ms',0)
             steps=[]
             payload_used=False
-            for t in range(self.cfg.horizon):
+            for t in range(H):
                 text=None
                 if bool(out['text_selected'][row,t]):
                     if prepared_text is None or prepared_text[row] is None:
