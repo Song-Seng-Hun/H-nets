@@ -316,14 +316,21 @@ class GDN2Block(nn.Module):
         return x, v_raw
 
 
-def _apply_rope(x: torch.Tensor, start: int = 0) -> torch.Tensor:
+def _apply_rope(x: torch.Tensor, start: int = 0, *, positions=None) -> torch.Tensor:
     half = x.shape[-1] // 2
     freq = 10000.0 ** (-torch.arange(half, device=x.device, dtype=torch.float32) / half)
-    pos = torch.arange(start, start + x.shape[-2], device=x.device, dtype=torch.float32)
+    pos = torch.arange(start, start + x.shape[-2], device=x.device, dtype=torch.float32) if positions is None else positions.to(device=x.device,dtype=torch.float32)
     ang = pos[:, None] * freq[None, :]
     cos, sin = ang.cos()[None, None], ang.sin()[None, None]
     left, right = x.float().chunk(2, dim=-1)
     return torch.cat([left * cos - right * sin, left * sin + right * cos], dim=-1).to(x.dtype)
+
+
+def _rebase_rope(keys: torch.Tensor, shifts) -> torch.Tensor:
+    """Rotate already-positioned keys by a constant or per-key position delta."""
+    delta = torch.full((keys.size(-2),),float(shifts),device=keys.device) if isinstance(shifts,int) else torch.as_tensor(shifts,device=keys.device)
+    if delta.ndim!=1 or delta.numel()!=keys.size(-2):raise ValueError('one RoPE shift per retained key required')
+    return _apply_rope(keys,positions=delta)
 
 
 class CausalAttnBlock(nn.Module):

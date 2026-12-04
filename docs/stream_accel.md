@@ -96,3 +96,9 @@ CPU: `python -I -B -m pytest -q`. The new GPU regression is opt-in:
 set `HNETS_GPU_TEST=1`, leave `CUDA_VISIBLE_DEVICES` visible, and run only
 `tests/test_stream_accel.py::test_cuda_inference_transition_budget_and_owned_state`.
 Other legacy test modules deliberately hide CUDA during collection.
+
+## SASH alternative
+
+For host-promoted Upper thoughts plus a Lower event window, see [SASH memory](sash_memory.md).
+SASH and `rolling_window=True` are mutually exclusive. KV layout changes/restores clear
+session graphs; real GPU SASH capture/VRAM has not been verified by the CPU suite.

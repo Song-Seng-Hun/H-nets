@@ -6,12 +6,13 @@ _MODEL_EXPORTS=(
     'expand_hierarchical_checkpoint','inspect_hierarchical_chunks','load_outer_from_stage1','make_config',
 )
 _OPTIM_EXPORTS=('NorMuonAdamW','mom_warmup_val','wsd_lr_mult','zeropower_via_newtonschulz5')
-__all__=list(_MODEL_EXPORTS+_OPTIM_EXPORTS)
+_SESSION_EXPORTS=('SashConfig',)
+__all__=list(_MODEL_EXPORTS+_OPTIM_EXPORTS+_SESSION_EXPORTS)
 
 
 def __getattr__(name):
     if name not in __all__: raise AttributeError(name)
-    module=import_module('.model' if name in _MODEL_EXPORTS else '.optim',__name__)
+    module=import_module('.model' if name in _MODEL_EXPORTS else '.optim' if name in _OPTIM_EXPORTS else '.multimodal_session',__name__)
     value=getattr(module,name)
     globals()[name]=value
     return value

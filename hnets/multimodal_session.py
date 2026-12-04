@@ -14,7 +14,7 @@ import math
 import torch
 from torch import nn
 
-from .model import HierarchicalHNetLM,HNetStage,RMSNorm,StreamingState,_stream_center
+from .model import HierarchicalHNetLM,HNetStage,RMSNorm,StreamingState,_stream_center,_rebase_rope
 from .vision_hit import CentralPrefixAdapter,VisionPacket
 from .action_hnet import ActionHNet,ActionHNetConfig
 from .action_codec import ActionState
@@ -97,6 +97,29 @@ class SessionConflict(ValueError):
 
 
 @dataclass(frozen=True)
+class SashConfig:
+    max_upper_episodes: int = 15
+    max_upper_tokens: int = 256
+    max_lower_tokens: int = 256
+    checkpoint_on_thought: bool = True
+
+    def __post_init__(self):
+        if any(type(v) is not int or v<1 for v in (self.max_upper_episodes,self.max_upper_tokens,self.max_lower_tokens)):
+            raise ValueError('positive integer SASH budgets required')
+        if type(self.checkpoint_on_thought) is not bool:raise ValueError('checkpoint_on_thought must be bool')
+
+
+def _clone_hybrid(value):
+    """Clone without changing dtype or silently detaching training gradients."""
+    if torch.is_tensor(value):return value.clone()
+    if isinstance(value,dict):return {k:_clone_hybrid(v) for k,v in value.items()}
+    if isinstance(value,tuple):return tuple(_clone_hybrid(v) for v in value)
+    if isinstance(value,list):return [_clone_hybrid(v) for v in value]
+    if isinstance(value,StreamingState):return StreamingState(_clone_hybrid(value.rows))
+    return value
+
+
+@dataclass(frozen=True)
 class EventStamp:
     session_epoch: str
     event_seq: int
@@ -128,9 +151,16 @@ class MultimodalSession:
                  action_model: Optional[ActionHNet]=None,audio_adapter: Optional['AudioCentralAdapter']=None,
                  platon_fusion: Optional[PlatonSlotFusion]=None,
                  central_cum_ratio: float=1.,max_center_tokens: int=2048,session_epoch: Optional[str]=None,
-                 use_cuda_graph: bool=False,max_graph_entries: int=32,rolling_window: bool=False):
+                 use_cuda_graph: bool=False,max_graph_entries: int=32,rolling_window: bool=False,
+                 sash_config: Optional[SashConfig]=None):
         if not math.isfinite(central_cum_ratio) or central_cum_ratio<=0 or type(max_center_tokens) is not int or max_center_tokens<1:
             raise ValueError('invalid central time policy/budget')
+        if sash_config is not None:
+            if not isinstance(sash_config,SashConfig):raise ValueError('SashConfig required')
+            if rolling_window:raise ValueError('SASH and rolling_window are mutually exclusive')
+            if sash_config.max_upper_tokens+sash_config.max_lower_tokens>max_center_tokens:
+                raise ValueError('SASH budgets exceed central budget')
+        self.sash_config=sash_config
         self.lm=lm
         center=lm.body
         self.depth=0
@@ -159,6 +189,9 @@ class MultimodalSession:
             self.center_state=None; self.text_cache=None; self.last_hidden=None
             self.last_kind=None; self.session_mode='text'; self.raw_cursors={}
             self.observations={}; self.frames=set(); self.pending_proposals={}; self.tape=[]
+            self.upper_episodes=();self.upper_tokens=0;self.lower_tokens=0;self.upper_checkpoint=None
+            self.sawtooth_resets=0;self.upper_evictions=0;self.lower_evictions=0
+            self._sash_promoting=False;self._sash_thought_tokens=0;self._sash_lower_event_tokens=0
 
     def clear_cuda_graphs(self):
         if self.graph_runner is not None: self.graph_runner.clear()
@@ -181,17 +214,22 @@ class MultimodalSession:
                 raise SessionConflict('available_at moved backwards')
             names=('center_state','text_cache','last_hidden','last_kind','session_mode','raw_cursors','observations','frames','pending_proposals','tape')
             before={name:getattr(self,name) for name in names}
+            sash_names=('upper_episodes','upper_tokens','lower_tokens','upper_checkpoint','sawtooth_resets',
+                        'upper_evictions','lower_evictions','_sash_promoting','_sash_thought_tokens','_sash_lower_event_tokens')
+            if self.sash_config is not None:before.update({name:getattr(self,name) for name in sash_names})
+            if self.sash_config is not None:self._sash_lower_event_tokens=0
             self._active=True
             try:
                 result=work()
                 self._mount_leaf()
                 record=dict(asdict(stamp),kind=kind,center_count=0 if self.center_state is None else self.center_state['count'])
                 self.tape=self.tape+[record]
-                if self.rolling_window: self.tape=self.tape[-self.max_center_tokens:]
+                if self.rolling_window or self.sash_config is not None: self.tape=self.tape[-self.max_center_tokens:]
             except Exception:
                 # Native streaming returns fresh tensors/dicts; restoring references
                 # also restores the outer cache after a mid-event budget failure.
                 for name,value in before.items(): setattr(self,name,value)
+                if self.sash_config is not None:self.clear_cuda_graphs()
                 raise
             finally:
                 self._active=False
@@ -216,9 +254,23 @@ class MultimodalSession:
         if tokens.ndim!=3 or tokens.size(0)!=1 or tokens.size(-1)!=self.lm.cfg.center.dim:
             raise ValueError('central event requires [1,N,Dcenter]')
         n=tokens.size(1)
+        if self.sash_config is not None and n:
+            if self._sash_promoting:
+                if self._sash_thought_tokens+n>self.sash_config.max_upper_tokens:
+                    raise SessionConflict('single thought exceeds Upper Sash budget')
+                self._sash_thought_tokens+=n;self.upper_tokens+=n
+            else:
+                if self._sash_lower_event_tokens+n>self.sash_config.max_lower_tokens:
+                    raise SessionConflict('single event exceeds Lower Sash budget')
+                self._sash_lower_event_tokens+=n
+                drop=max(0,self.lower_tokens+n-self.sash_config.max_lower_tokens)
+                if drop:
+                    self._retain_sash(((0,self.upper_tokens),(self.upper_tokens+drop,self.upper_tokens+self.lower_tokens)))
+                    self.lower_tokens-=drop;self.lower_evictions+=drop
+                self.lower_tokens+=n
         old=dict(self.center_state or {})
         count=old.get('count',0);total=old.get('total_count',count)
-        if not self.rolling_window and count+n>self.max_center_tokens: raise SessionConflict('central episode token budget exceeded')
+        if not self.rolling_window and not self._sash_promoting and count+n>self.max_center_tokens: raise SessionConflict('central episode token budget exceeded')
         if self.rolling_window:
             if n>self.max_center_tokens: raise SessionConflict('single event exceeds center budget')
             drop=max(0,count+n-self.max_center_tokens)
@@ -227,10 +279,8 @@ class MultimodalSession:
                 for block in old.get('blocks',()):
                     block=dict(block);mix=dict(block['mix'])
                     if 'k' in mix:
-                        key=mix['k'][:,:,drop:];half=key.shape[-1]//2
-                        angle=-drop*10000.**(-torch.arange(half,device=key.device,dtype=torch.float32)/half)
-                        left,right=key.float().chunk(2,-1)
-                        mix['k']=torch.cat([left*angle.cos()-right*angle.sin(),left*angle.sin()+right*angle.cos()],-1).to(key.dtype)
+                        key=mix['k'][:,:,drop:]
+                        mix['k']=_rebase_rope(key,-drop)
                         mix['v']=mix['v'][:,:,drop:].clone();mix['rope_offset']=key.size(2)
                         if not key.size(2):mix.pop('pending_v',None)
                     block['mix']=mix;blocks.append(block)
@@ -239,9 +289,89 @@ class MultimodalSession:
         pos=torch.arange(total,total+n,device=tokens.device,dtype=torch.long).unsqueeze(0)
         y,core=_stream_center(self.center,tokens,old,pos,self.central_cum_ratio,graph_runner=self.graph_runner)
         self.center_state={**old,**core,**(metadata or {})}
-        if self.rolling_window: self.center_state['total_count']=total+n
+        if self.rolling_window or self.sash_config is not None: self.center_state['total_count']=total+n
         self.last_hidden=y[:,-1:]; self.last_kind=kind
         return y
+
+    def _retain_sash(self,ranges):
+        """Functional KV selection; preserve recurrent state, rebase retained keys."""
+        old=dict(self.center_state or {});count=old.get('count',0)
+        ranges=tuple((a,b) for a,b in ranges if b>a)
+        kept=sum(b-a for a,b in ranges);blocks=[]
+        checkpoint=(self.upper_checkpoint or {}).get('center_state') or {}
+        for i,block in enumerate(old.get('blocks',())):
+            block=dict(block);mix=dict(block['mix'])
+            if 'k' in mix:
+                key=mix['k'];indices=torch.cat([torch.arange(a,b,device=key.device) for a,b in ranges]) if ranges else torch.empty(0,device=key.device,dtype=torch.long)
+                selected=key.index_select(2,indices)
+                shifts=torch.arange(kept,device=key.device)-indices
+                mix['k']=_rebase_rope(selected,shifts)
+                had_pending='pending_v' in mix
+                last_survives=bool(ranges and ranges[-1][1]==count)
+                v_count=kept-(1 if had_pending and kept else 0)
+                v_indices=indices[:v_count] if had_pending else indices
+                mix['v']=mix['v'].index_select(2,v_indices).clone()
+                mix['rope_offset']=kept
+                if not kept:mix.pop('pending_v',None)
+                elif had_pending and not last_survives:
+                    boundary=checkpoint.get('blocks',())[i]['mix']
+                    # Native V-blend finalizes last Upper V using first Lower V.
+                    # Re-open exactly the saved raw Upper value after removing Lower.
+                    mix['pending_v']=boundary['pending_v'].clone()
+            block['mix']=mix;blocks.append(block)
+        old['blocks']=tuple(blocks);old['count']=kept
+        self.center_state=old;self.clear_cuda_graphs()
+
+    def _evict_upper(self):
+        if not self.upper_episodes:raise SessionConflict('single thought exceeds Upper Sash budget')
+        drop=self.upper_episodes[0]['tokens']
+        count=(self.center_state or {}).get('count',0)
+        self._retain_sash(((drop,count),))
+        self.upper_episodes=self.upper_episodes[1:];self.upper_tokens-=drop;self.upper_evictions+=1
+
+    def commit_thought(self,*,text_ids: Optional[torch.Tensor]=None,tokens: Optional[torch.Tensor]=None,
+                       stamp: EventStamp,summary_tag: str='') -> dict:
+        """Promote an explicit summary, clearing Lower and checkpointing Upper.
+
+        Text uses native byte encoders/routers. The budget counts emitted central
+        tokens, not bytes. This never generates a summary or invokes a model API.
+        """
+        if (text_ids is None)==(tokens is None):raise ValueError('provide exactly one of text_ids/tokens')
+        if self.sash_config is None:raise SessionConflict('commit_thought requires SASH')
+        if not isinstance(summary_tag,str):raise ValueError('summary_tag must be text')
+        if text_ids is not None and (text_ids.ndim!=2 or text_ids.size(0)!=1 or text_ids.size(1)==0):
+            raise ValueError('nonempty [1,L] text required')
+        def work():
+            total=(self.center_state or {}).get('total_count',(self.center_state or {}).get('count',0))
+            if self.sash_config.checkpoint_on_thought and self.upper_checkpoint is not None:
+                self.center_state=_clone_hybrid(self.upper_checkpoint['center_state'])
+                self.text_cache=_clone_hybrid(self.upper_checkpoint['text_cache'])
+                self.center_state['total_count']=total
+                self.clear_cuda_graphs()
+            else:self._retain_sash(((0,self.upper_tokens),))
+            self.lower_tokens=0;self.sawtooth_resets+=1;self._sash_promoting=True;self._sash_thought_tokens=0
+            if text_ids is not None:
+                out=self.lm.prefill(text_ids,self.text_cache,central_hook=self._text_hook)
+                self.text_cache=out['cache'];result=dict(out)
+            else:result={'hidden':self._append(tokens,'thought')}
+            if not self._sash_thought_tokens:raise SessionConflict('thought emitted no central tokens')
+            self.upper_episodes=self.upper_episodes+(dict(tokens=self._sash_thought_tokens,summary_tag=summary_tag),)
+            while (len(self.upper_episodes)>self.sash_config.max_upper_episodes or
+                   self.upper_tokens>self.sash_config.max_upper_tokens):self._evict_upper()
+            self._sash_promoting=False
+            self.last_kind='thought'
+            self._mount_leaf()
+            self.upper_checkpoint=_clone_hybrid(dict(center_state=self.center_state,text_cache=self.text_cache))
+            result['sash']=self.sash_stats()
+            return result
+        return self._event(stamp,'thought',work)
+
+    def sash_stats(self) -> dict:
+        with self._lock:
+            return dict(enabled=self.sash_config is not None,upper_episodes=len(self.upper_episodes),
+                        upper_tokens=self.upper_tokens,lower_tokens=self.lower_tokens,
+                        total_tokens=self.upper_tokens+self.lower_tokens,sawtooth_resets=self.sawtooth_resets,
+                        upper_evictions=self.upper_evictions,lower_evictions=self.lower_evictions)
 
     def _text_hook(self,center,x,unused_leaf,raw_pos,unused_ratio):
         if center is not self.center: raise SessionConflict('different central module in native text path')
