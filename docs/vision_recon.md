@@ -243,3 +243,59 @@ encoding, skip-on/off decoding and masked reconstruction. Registers participate
 in Lv3 bidirectional attention, then are stripped before packet/decode; they
 do not consume K's external token budget. CPU shape/gradient/parity checks do
 not establish downstream accuracy; GPU learning/linear probe remains separate.
+
+
+## Original-resolution ROI zoom (global + crop prefix)
+
+```python
+from hnets import crop_and_resize_rois, merge_vision_packets
+# full_images: floating [B,C,H_original,W_original], same preprocessing as encoder
+views = encoder.encode_with_rois(full_images, [(0.2,0.1,0.5,0.4)],
+    max_rois=4, frame_id=7, capture_time=1.0, available_at=1.1)
+packet = merge_vision_packets(views)
+projected = adapter.project_vision(packet)
+# adapter.forward_center(center, packet, text_tokens, text_valid, ...) also works.
+```
+
+Each view uses the same encoder weights. Global images resize bilinearly to
+cfg.img_size; each ROI crops directly from the original image, never the resized
+global image. No ROI detector or selection policy is added. Caller chooses boxes
+and max_rois (nonnegative integer, default 4); count over budget is rejected
+before encoder work. None/empty boxes return only the global packet. Exactly
+cfg.img_size input with no ROIs preserves the ordinary forward output bit-exact.
+
+crop_and_resize_rois(full_images, boxes, out_size) returns [B,M,C,Hout,Wout].
+Boxes are shared [M,4] sequences/tensors or per-image [B,M,4] tensors, normalized
+(x0,y0,x1,y1) image-edge coordinates. Require finite 0<=x0<x1<=1 and
+0<=y0<y1<=1. out_size is an integer or (height,width). Empty M is supported.
+Sampling is bilinear grid_sample, align_corners=False, border padding; output
+pixel centers lie inside each box. Each ROI is sampled from the original batch
+without replicating the full high-resolution image M times. Half/bfloat16
+sampling runs in FP32 then casts back; float64 is retained for precision checks.
+Gradients reach original pixels (and tensor box coordinates through sampling).
+No other batch row contributes to a crop. No antialias filter or learned resize
+is introduced; ROI selection should give sufficient original pixels per target.
+
+VisionPacket adds backward-compatible view_id=0 and crop_box=(0,0,1,1).
+ROI packets use view_id=1..M. Shared crop metadata is a tuple; if batch rows have
+different boxes, crop_box is a detached [B,4] Tensor. Slot coordinates are mapped
+as origin + local_uv * extent, retaining gradients, into full-frame coordinates.
+Metadata construction/validation may synchronize; no CUDA-graph claim is made.
+
+merge_vision_packets preserves supplied view order and concatenates tokens,
+valid masks and global slot coordinates. One packet returns unchanged. Multiple
+views have view_id=-1 and a full-frame crop_box; keep the original view list for
+per-view provenance. Matching batch/embedding dimensions, device/dtype,
+frame_id/source_id/capture_time/dt_policy are required. available_at is the
+maximum across views so a merged observation is not treated as ready too early.
+If all attention tensors share Nsource, rows concatenate with the slot order;
+columns still refer to each slot's LOCAL view grid, not a shared global pixel
+lattice. Otherwise attn_weights=None. These merged packets are for prefix/center
+ingestion, not reconstruction with a single-view hierarchy cache. Decoder and
+boundary visualization should use original per-view packets/caches.
+
+External budget grows to (1+M)*K slots; image encoding and central prefix work
+grow accordingly. ROI support does not promise better learned recognition or
+RTX 2060 latency. CPU tests verify retained high-frequency signals/gradients,
+coordinate geometry, batch isolation, merged masks and frozen-center autograd;
+GPU accuracy/cost measurement remains separate.

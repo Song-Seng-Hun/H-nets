@@ -17,8 +17,8 @@ from __future__ import annotations
 
 import math
 from contextlib import contextmanager
-from dataclasses import dataclass
-from typing import Any, Dict, Iterator, Optional, Tuple
+from dataclasses import dataclass, replace
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple, Union
 
 import torch
 import torch.nn as nn
@@ -124,12 +124,14 @@ class VisionPacket:
     tokens: torch.Tensor       # [B, K, d_lv3]
     valid: torch.Tensor        # [B, K] bool
     slot_coords: torch.Tensor  # [B, K, 2] normalized (u, v) in [0, 1]
-    attn_weights: torch.Tensor # [B,K,Nsource], row-normalized; Lv2 fixed / Lv1 dynamic
+    attn_weights: Optional[torch.Tensor] # [B,K,Nsource]; None for incompatible merged source grids
     frame_id: int = 0
     capture_time: float = 0.0
     available_at: float = 0.0
     source_id: str = "screen"
     dt_policy: str = "logical_unit"
+    view_id: int = 0  # 0 global, 1..M ROI, -1 merged views
+    crop_box: Union[Tuple[float, float, float, float], torch.Tensor] = (0.0, 0.0, 1.0, 1.0)
 
 
 @dataclass(frozen=True)
@@ -477,6 +479,96 @@ class DynamicHiTGrouper(nn.Module):
         return groups.to(h1.dtype), centers.to(h1.dtype), assignment, assignment.argmax(dim=1), balance_loss
 
 
+def _roi_input(full_images, boxes, out_size):
+    if not isinstance(full_images, torch.Tensor) or full_images.ndim != 4 or not full_images.is_floating_point() or any(n < 1 for n in full_images.shape):
+        raise ValueError("full_images must be nonempty floating [B,C,H,W]")
+    if type(out_size) is int:
+        out_size = (out_size, out_size)
+    if not isinstance(out_size, (tuple, list)) or len(out_size) != 2 or any(type(n) is not int or n < 1 for n in out_size):
+        raise ValueError("out_size must be a positive int or (height,width)")
+    dtype = torch.float64 if full_images.dtype == torch.float64 else torch.float32
+    boxes = torch.as_tensor(boxes, device=full_images.device)
+    if boxes.dtype == torch.bool or boxes.is_complex():
+        raise ValueError("boxes must contain real coordinates")
+    # Flat empty sequence is the unambiguous shared zero-ROI case.
+    if boxes.ndim == 1 and boxes.numel() == 0:
+        boxes = boxes.reshape(0, 4)
+    if boxes.ndim == 2 and boxes.shape[-1] == 4:
+        boxes = boxes.unsqueeze(0).expand(full_images.size(0), -1, -1)
+    if boxes.ndim != 3 or boxes.size(0) != full_images.size(0) or boxes.size(-1) != 4:
+        raise ValueError("boxes must be shared [M,4] or per-image [B,M,4]")
+    boxes = boxes.to(dtype=dtype)
+    if not bool(torch.isfinite(boxes).all()) or not bool(((boxes >= 0) & (boxes <= 1)).all()) or not bool((boxes[..., 2:] > boxes[..., :2]).all()):
+        raise ValueError("boxes require finite 0<=x0<x1<=1 and 0<=y0<y1<=1")
+    return boxes, tuple(out_size)
+
+
+def _sample_rois(full_images, boxes, out_size):
+    b, c = full_images.shape[:2]
+    oh, ow = out_size
+    if boxes.size(1) == 0:
+        return full_images.new_empty((b, 0, c, oh, ow))
+    # Pixel centers under align_corners=False; normalized boxes describe edges.
+    dtype = boxes.dtype
+    y = (torch.arange(oh, device=full_images.device, dtype=dtype) + .5) / oh
+    x = (torch.arange(ow, device=full_images.device, dtype=dtype) + .5) / ow
+    yy, xx = torch.meshgrid(y, x, indexing='ij')
+    uv = torch.stack([xx, yy], dim=-1)[None]
+    source = full_images.to(dtype=dtype)
+    crops = []
+    # One original-frame batch per call avoids B*M copies of high-res images.
+    for m in range(boxes.size(1)):
+        box = boxes[:, m]
+        grid = box[:, None, None, :2] + uv * (box[:, None, None, 2:] - box[:, None, None, :2])
+        crop = F.grid_sample(source, grid * 2 - 1, mode='bilinear', padding_mode='border', align_corners=False)
+        crops.append(crop.to(full_images.dtype))
+    return torch.stack(crops, dim=1)
+
+
+def crop_and_resize_rois(full_images, boxes, out_size):
+    """Original-frame edge boxes -> differentiable [B,M,C,Hout,Wout] crops.
+
+    Shared [M,4] and per-image [B,M,4] boxes are supported. CPU half/bfloat16
+    sample in FP32 then cast back. No pixels from another batch row are read.
+    """
+    boxes, size = _roi_input(full_images, boxes, out_size)
+    return _sample_rois(full_images, boxes, size)
+
+
+def merge_vision_packets(packets: Sequence[VisionPacket]) -> VisionPacket:
+    """Concatenate ordered views of one frame; attention remains view-local.
+
+    view_id=-1 marks multiple views; incompatible source grids yield None
+    attention weights. Keep the original list for per-view crop provenance.
+    """
+    packets = list(packets)
+    if not packets:
+        raise ValueError("at least one VisionPacket required")
+    first = packets[0]
+    if not isinstance(first, VisionPacket) or first.tokens.ndim != 3:
+        raise ValueError("VisionPacket tokens must be [B,K,D]")
+    b, _, d = first.tokens.shape
+    for p in packets:
+        if not isinstance(p, VisionPacket) or p.tokens.ndim != 3 or p.tokens.size(0) != b or p.tokens.size(2) != d or p.tokens.device != first.tokens.device or p.tokens.dtype != first.tokens.dtype:
+            raise ValueError("packets require matching batch, embedding dimension, device and dtype")
+        if p.valid.shape != p.tokens.shape[:2] or p.valid.dtype != torch.bool or p.valid.device != p.tokens.device or p.slot_coords.shape != (*p.tokens.shape[:2], 2) or p.slot_coords.device != p.tokens.device or p.slot_coords.dtype != first.slot_coords.dtype:
+            raise ValueError("packet mask/coordinate shape, dtype or device mismatch")
+        if (p.frame_id, p.source_id, p.capture_time, p.dt_policy) != (first.frame_id, first.source_id, first.capture_time, first.dt_policy):
+            raise ValueError("packets must refer to the same frame, source, capture time and dt policy")
+        if p.attn_weights is not None and (p.attn_weights.ndim != 3 or p.attn_weights.shape[:2] != p.tokens.shape[:2] or p.attn_weights.device != p.tokens.device):
+            raise ValueError("attention must be [B,K,Nsource] on token device")
+    if len(packets) == 1:
+        return first
+    attention = None
+    if all(p.attn_weights is not None and p.attn_weights.size(2) == first.attn_weights.size(2) and p.attn_weights.dtype == first.attn_weights.dtype for p in packets):
+        attention = torch.cat([p.attn_weights for p in packets], dim=1)
+    return replace(first, tokens=torch.cat([p.tokens for p in packets], dim=1),
+                   valid=torch.cat([p.valid for p in packets], dim=1),
+                   slot_coords=torch.cat([p.slot_coords for p in packets], dim=1),
+                   attn_weights=attention, view_id=-1, crop_box=(0., 0., 1., 1.),
+                   available_at=max(p.available_at for p in packets))
+
+
 class VisionHiTEncoder(nn.Module):
     """HiT v0.1 fixed-budget encoder: 256x256 RGB -> VisionPacket(K=32, d=1024)."""
 
@@ -579,6 +671,37 @@ class VisionHiTEncoder(nn.Module):
             available_at=available_at,
             source_id=source_id,
         )
+
+    def encode_with_rois(self, full_images, roi_boxes=None, *, max_rois: int = 4,
+                         frame_id=0, capture_time=0.0, available_at=0.0,
+                         source_id="screen") -> List[VisionPacket]:
+        """Global view plus original-frame crops, with full-frame slot coordinates.
+
+        Shared ROI metadata is a tuple; distinct per-row boxes use [B,4] Tensor
+        metadata. Caller controls ROI selection/budget; no automatic detector.
+        """
+        if type(max_rois) is not int or max_rois < 0:
+            raise ValueError("max_rois must be a non-negative integer")
+        boxes, size = _roi_input(full_images, [] if roi_boxes is None else roi_boxes, self.cfg.img_size)
+        if boxes.size(1) > max_rois:
+            raise ValueError("ROI count exceeds max_rois")
+        if full_images.size(1) != self.cfg.in_chans:
+            raise ValueError("full_images channels must match encoder config")
+        global_images = full_images
+        if full_images.shape[-2:] != size:
+            global_images = F.interpolate(full_images, size=size, mode='bilinear', align_corners=False)
+        metadata = dict(frame_id=frame_id, capture_time=capture_time, available_at=available_at, source_id=source_id)
+        packets = [self(global_images, **metadata)]
+        crops = _sample_rois(full_images, boxes, size)
+        for m in range(boxes.size(1)):
+            local = self(crops[:, m], **metadata)
+            box = boxes[:, m]
+            mapped = box[:, None, :2] + local.slot_coords.to(box.dtype) * (box[:, None, 2:] - box[:, None, :2])
+            shared = bool((box == box[:1]).all())
+            crop_meta = tuple(box[0].detach().cpu().tolist()) if shared else box.detach().clone()
+            packets.append(replace(local, view_id=m+1, crop_box=crop_meta, slot_coords=mapped.to(local.slot_coords.dtype)))
+        return packets
+
 
     def encode_with_cache(
         self,
