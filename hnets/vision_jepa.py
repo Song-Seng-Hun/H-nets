@@ -76,13 +76,14 @@ class VisionJEPAConfig:
     sigreg_weight: float = .1
     aux_weight: float = .01
     ema_momentum: float = .996
+    h1_sigreg_weight: float = 0.0
 
     def __post_init__(self):
         if any(type(v) is not int or v < 1 for v in (self.predictor_dim,self.predictor_heads,self.predictor_depth,self.ssl_dim,self.sigreg_num_slices)):
             raise ValueError('predictor/SSL dimensions, heads, depth and slices must be positive integers')
         if self.predictor_dim % self.predictor_heads or self.predictor_dim % 4:
             raise ValueError('predictor_dim must divide by heads and by four for 2D positions')
-        for name in ('sigreg_weight','aux_weight'):
+        for name in ('sigreg_weight','aux_weight','h1_sigreg_weight'):
             v=getattr(self,name)
             if isinstance(v,bool) or not isinstance(v,Real) or not math.isfinite(v) or v < 0: raise ValueError(f'invalid {name}')
         _momentum(self.ema_momentum)
@@ -199,8 +200,12 @@ class VisionJEPAModel(nn.Module):
             sigreg=self.sigreg(z.reshape(-1,self.jepa_cfg.ssl_dim))
             aux=cache_s.aux_loss if cache_s.aux_loss is not None else jepa.new_zeros(())
             total=jepa+self.jepa_cfg.sigreg_weight*sigreg+self.jepa_cfg.aux_weight*aux
+            h1_sigreg=jepa.new_zeros(())
+            if self.jepa_cfg.h1_sigreg_weight > 0:
+                h1_sigreg=self.sigreg(cache_s.h1[~target_mask].float())
+                total=total+self.jepa_cfg.h1_sigreg_weight*h1_sigreg
         metrics=dict(jepa_loss=jepa.detach(),sigreg_loss=sigreg.detach(),aux_loss=aux.detach(),
-                     mask_ratio=target_mask.float().mean().detach(),total_loss=total.detach())
+                     mask_ratio=target_mask.float().mean().detach(),total_loss=total.detach(),h1_sigreg_loss=h1_sigreg.detach())
         outputs=dict(student_packet=pkt_s,student_cache=cache_s,pred_h1=pred,target_h1=target_h1.detach(),
                      target_mask=target_mask,student_images=masked_images)
         return total,metrics,outputs

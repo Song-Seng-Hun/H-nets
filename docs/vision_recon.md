@@ -212,3 +212,34 @@ the next A/B. Equal earlier K32/K64 scores alone do not establish the cause of a
 quality ceiling. Dynamic grouping changes source resolution, parameters and map
 side-information size (N1 vs N2), so fixed K is not identical bitrate or compute.
 No causal diagnosis or trained quality gain is established by these CPU tests.
+
+
+## Preserving background summary (opt-in)
+
+VisionHiTConfig(grouping_mode='dynamic_merge', grouping_bg_sink=True,
+num_slots=32, n_registers=4, ...) reserves the last slot (K-1) as a learned
+global summary. Requires a bool flag and K>=2. The default False preserves
+existing state dicts, parameter counts and outputs exactly. DynamicHiTGrouper
+also exposes bg_sink=False as its final optional constructor argument.
+
+Background seed = global mean normalized key + its learned prototype; all
+foreground seeds retain spatial anchors. Both assignment iterations remove the
+last slot's spatial-distance penalty, while content similarity still selects
+patches. The pooled background feature/centroid stays in the K slots and in the
+same symmetric unpool map. Nothing discards color/lighting/background content.
+The name is a role bias, not supervised background detection or a guarantee that
+an untrained prototype assigns every real background patch to that slot.
+
+Let u_k=sum_n assignment[k,n]/N for all N patches and F=K-1. The auxiliary
+objective is mean((F*u_foreground - sum(u_foreground))**2) plus
+mean(relu(u_background-0.85)**2). Foreground is balanced only against its total
+mass, with the original all-patch denominator; no fixed foreground/background
+share or background 1/K target is imposed. The cap is a gentle soft penalty,
+not a hard upper bound on background assignments. All output slot counts remain
+K, including empty/low-mass slots, as in the original grouper.
+
+Existing n_registers=4 is compatible with background grouping, cached/direct
+encoding, skip-on/off decoding and masked reconstruction. Registers participate
+in Lv3 bidirectional attention, then are stripped before packet/decode; they
+do not consume K's external token budget. CPU shape/gradient/parity checks do
+not establish downstream accuracy; GPU learning/linear probe remains separate.

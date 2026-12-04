@@ -44,7 +44,7 @@ the teacher with update_ema(momentum=0) before starting the comparison. Keep the
 new predictor/SSL head initialization and tuning budget explicit.
 
 forward returns `(total_loss, metrics)` with detached scalar Tensor metrics:
-jepa_loss, sigreg_loss, aux_loss, mask_ratio, total_loss. It does not return
+jepa_loss, sigreg_loss, aux_loss, mask_ratio, total_loss, h1_sigreg_loss. It does not return
 Python floats or retain an output packet in that logging dict. For diagnostics,
 forward_with_outputs returns `(total_loss, metrics, outputs)` where outputs has
 student_packet, student_cache, pred_h1, target_h1, target_mask and student_images.
@@ -135,3 +135,26 @@ slots) with explicit train/eval splits and budgets. Keep that probe distinct fro
 JEPA pretraining loss. Hard group boundaries are diagnostic overlays, not ground-
 truth segmentation labels. No GPU training, data download or semantic quality
 claim is established by the CPU implementation tests.
+
+
+## Optional visible Lv1 SIGReg and preserving background slot
+
+VisionJEPAConfig(h1_sigreg_weight=0.0) leaves the old objective and RNG stream
+bit-exact. Its h1_sigreg_loss metric is a scalar zero when disabled. Positive
+finite weights apply the existing FP32 SIGRegLoss directly to student cache.h1
+rows selected by ~target_mask, adding weight * h1_sigreg_loss to total. No extra
+parameters/projector are created. Fewer than four visible rows make the existing
+SIGReg return zero. The student image is masked before encoding, so this loss
+cannot read hidden original pixels; it may backpropagate through the student's
+visible-context computation. This is an anti-collapse candidate, not a verified
+semantic-quality improvement. Target loss and teacher labels remain unchanged.
+
+For GPU A/B, instantiate VisionHiTConfig(grouping_mode='dynamic_merge',
+grouping_bg_sink=True, num_slots=32, n_registers=4, ...) and
+VisionJEPAConfig(h1_sigreg_weight=0.1, ...). The last of K slots preserves a
+global background summary. Registers participate in Lv3 attention and are
+stripped before VisionPacket; the predictor still receives exactly K slots.
+EMA includes register parameters; update only after successful optimizer steps.
+Keep each option's effect distinguishable under a fixed budget/split/probe.
+Ordinary disabled configs create no extra parameters or random draws. See
+vision_recon.md for the background load objective and limitations.

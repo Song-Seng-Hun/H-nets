@@ -47,7 +47,7 @@ def test_teacher_isolation_gradient_flow_and_ema(mode):
     teacher_before=copy.deepcopy(m.teacher.state_dict())
     loss,metrics,outputs=m.forward_with_outputs(image,generator=torch.Generator().manual_seed(9))
     assert loss.ndim==0 and torch.isfinite(loss)
-    assert set(metrics)=={'jepa_loss','sigreg_loss','aux_loss','mask_ratio','total_loss'}
+    assert set(metrics)=={'jepa_loss','sigreg_loss','aux_loss','mask_ratio','total_loss','h1_sigreg_loss'}
     assert all(torch.is_tensor(v) and not v.requires_grad for v in metrics.values())
     expected=metrics['jepa_loss']+m.jepa_cfg.sigreg_weight*metrics['sigreg_loss']+m.jepa_cfg.aux_weight*metrics['aux_loss']
     torch.testing.assert_close(loss.detach(),expected)
@@ -126,3 +126,49 @@ def test_cpu_autocast_and_torch_free_package_import():
     loss.backward();assert torch.isfinite(m.ssl_proj[1].weight.grad).all()
     root=str(Path(__file__).resolve().parents[1])
     subprocess.run([sys.executable,'-I','-B','-c',f"import sys;sys.path.insert(0,{root!r});import hnets;assert 'torch' not in sys.modules"],check=True)
+
+
+def test_visible_h1_sigreg_background_registers_and_ema():
+    """Visible-only regularizer must train h1 without reading hidden pixels; registers retain K."""
+    from dataclasses import replace
+    v,j=configs('dynamic_merge');v=replace(v,grouping_bg_sink=True,n_registers=4)
+    for bad in (-1.,float('nan'),float('inf'),True):
+        with pytest.raises(ValueError):replace(j,h1_sigreg_weight=bad)
+    m=VisionJEPAModel(v,replace(j,h1_sigreg_weight=.1)).train()
+    x=torch.rand(2,3,32,32,requires_grad=True)
+    mask=block_patch_mask(2,(8,8),generator=torch.Generator().manual_seed(19))
+    rng=torch.get_rng_state()
+    loss,metrics,a=m.forward_with_outputs(x,target_mask=mask)
+    assert metrics['h1_sigreg_loss']>0 and torch.isfinite(loss)
+    expected=metrics['jepa_loss']+.1*metrics['sigreg_loss']+.01*metrics['aux_loss']+.1*metrics['h1_sigreg_loss']
+    torch.testing.assert_close(loss.detach(),expected)
+    a['student_cache'].h1.retain_grad()
+    loss.backward()
+    assert a['student_packet'].tokens.shape==(2,8,48)
+    for p in (m.student.patch_embed.proj.weight,m.student.lv3_registers):
+        assert p.grad is not None and torch.isfinite(p.grad).all() and p.grad.abs().sum()>0
+    assert all(p.grad is None for p in m.teacher.parameters())
+    pixels=mask.view(2,8,8).repeat_interleave(4,1).repeat_interleave(4,2)[:,None].expand_as(x)
+    assert x.grad[pixels].abs().sum()==0 and x.grad[~pixels].abs().sum()>0
+    changed=x.detach().clone();changed[pixels]=999.
+    torch.set_rng_state(rng)
+    _,other,b=m.forward_with_outputs(changed,target_mask=mask)
+    assert torch.equal(a['pred_h1'],b['pred_h1']) and torch.equal(a['student_packet'].tokens,b['student_packet'].tokens)
+    assert torch.equal(metrics['h1_sigreg_loss'],other['h1_sigreg_loss'])
+    reg=m.teacher.lv3_registers.detach().clone()
+    with torch.no_grad():m.student.lv3_registers.add_(.1)
+    m.update_ema(.5)
+    torch.testing.assert_close(m.teacher.lv3_registers,reg*.5+m.student.lv3_registers*.5)
+
+
+def test_h1_sigreg_disabled_has_no_extra_rng_or_parameters():
+    """Disabled option must preserve objective/RNG and checkpoint parameter names."""
+    from dataclasses import replace
+    v,j=configs('dynamic_merge');a=VisionJEPAModel(v,j)
+    b=VisionJEPAModel(v,replace(j,h1_sigreg_weight=0.))
+    b.load_state_dict(a.state_dict(),strict=True)
+    x=torch.rand(2,3,32,32);mask=block_patch_mask(2,(8,8))
+    rng=torch.get_rng_state();loss,metrics=a(x,target_mask=mask);after=torch.get_rng_state()
+    torch.set_rng_state(rng);other,other_metrics=b(x,target_mask=mask)
+    assert torch.equal(loss,other) and torch.equal(after,torch.get_rng_state())
+    assert metrics['h1_sigreg_loss'].item()==0 and other_metrics['h1_sigreg_loss'].item()==0

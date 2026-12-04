@@ -66,8 +66,13 @@ class VisionHiTConfig:
     decoder_shifted_window: bool = False
     decoder_pixel_refine: bool = False
     decoder_group_rel_pos: bool = False
+    grouping_bg_sink: bool = False
 
     def __post_init__(self) -> None:
+        if type(self.grouping_bg_sink) is not bool:
+            raise ValueError("grouping_bg_sink must be bool")
+        if self.grouping_bg_sink and (self.grouping_mode != "dynamic_merge" or type(self.num_slots) is not int or self.num_slots < 2):
+            raise ValueError("background summary requires dynamic_merge and at least two slots")
         if self.grouping_mode not in ("fixed", "dynamic_merge"):
             raise ValueError("grouping_mode must be fixed or dynamic_merge")
         if isinstance(self.grouping_temperature, bool) or not isinstance(self.grouping_temperature, (int, float)) or not math.isfinite(self.grouping_temperature) or self.grouping_temperature <= 0:
@@ -330,6 +335,7 @@ class DynamicHiTGrouper(nn.Module):
         temperature: float = 1.0,
         spatial_scale: float = 16.0,
         spatial_decay: float = 1.0,
+        bg_sink: bool = False,
     ):
         super().__init__()
         if type(num_slots) is not int or num_slots < 1 or isinstance(temperature, bool) or not isinstance(temperature, (int, float)) or not math.isfinite(temperature) or temperature <= 0:
@@ -338,6 +344,9 @@ class DynamicHiTGrouper(nn.Module):
             raise ValueError("non-negative finite spatial_scale required")
         if isinstance(spatial_decay, bool) or not isinstance(spatial_decay, (int, float)) or not math.isfinite(spatial_decay) or not (0.0 <= spatial_decay <= 1.0):
             raise ValueError("spatial_decay must be finite in [0, 1]")
+        if type(bg_sink) is not bool or (bg_sink and num_slots < 2):
+            raise ValueError("bg_sink must be bool and requires at least two slots")
+        self.bg_sink = bg_sink
         self.num_slots = num_slots
         self.temperature = float(temperature)
         self.spatial_decay = float(spatial_decay)
@@ -369,13 +378,18 @@ class DynamicHiTGrouper(nn.Module):
             content_scale = F.softplus(self.log_content_scale.float()).clamp(.1, 32.)
             distance = (centers[:, :, None] - coords[:, None]).square().sum(-1)
             seeds = torch.softmax(-spatial_scale * distance, dim=-1) @ keys
+            if self.bg_sink:
+                seeds = torch.cat([seeds[:, :-1], keys.mean(dim=1, keepdim=True)], dim=1)
             prototypes = F.normalize(self.slot_queries.float(), dim=-1, eps=1e-6)[None]
             queries = F.normalize(seeds + .1 * prototypes, dim=-1, eps=1e-6)
             temperature = min(max(self.temperature, torch.finfo(torch.float32).tiny), torch.finfo(torch.float32).max)
             for iteration in range(2):
                 step_spatial = spatial_scale * (self.spatial_decay ** iteration)
                 distance = (centers[:, :, None] - coords[:, None]).square().sum(-1)
-                scores = content_scale * (queries @ keys.transpose(1, 2)) - step_spatial * distance
+                spatial_penalty = step_spatial * distance
+                if self.bg_sink:
+                    spatial_penalty = torch.cat([spatial_penalty[:, :-1], torch.zeros_like(spatial_penalty[:, -1:])], dim=1)
+                scores = content_scale * (queries @ keys.transpose(1, 2)) - spatial_penalty
                 assignment = torch.softmax((scores - scores.amax(dim=1, keepdim=True)) / temperature, dim=1)
                 mass = assignment.sum(-1, keepdim=True)
                 means = assignment / mass.clamp_min(1e-6)
@@ -384,7 +398,14 @@ class DynamicHiTGrouper(nn.Module):
                     queries = F.normalize(means @ keys + .1 * prototypes, dim=-1, eps=1e-6)
             groups = means @ values
             usage = mass.squeeze(-1) / h1.size(1)
-            balance_loss = (usage * self.num_slots - 1.).square().mean()
+            if self.bg_sink:
+                # All-patch denominator retained: equalize only foreground mass,
+                # without imposing a fixed foreground/background share.
+                foreground_mass = usage[:, :-1].sum(dim=1, keepdim=True)
+                balance_loss = (usage[:, :-1] * (self.num_slots - 1) - foreground_mass).square().mean()
+                balance_loss = balance_loss + F.relu(usage[:, -1] - .85).square().mean()
+            else:
+                balance_loss = (usage * self.num_slots - 1.).square().mean()
         return groups.to(h1.dtype), centers.to(h1.dtype), assignment, assignment.argmax(dim=1), balance_loss
 
 
@@ -409,6 +430,7 @@ class VisionHiTEncoder(nn.Module):
                 cfg.grouping_temperature,
                 cfg.grouping_spatial_scale,
                 cfg.grouping_spatial_decay,
+                cfg.grouping_bg_sink,
             )
             if cfg.grouping_mode == "dynamic_merge"
             else None

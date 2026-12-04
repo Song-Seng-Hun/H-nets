@@ -167,3 +167,54 @@ def test_low_spatial_penalty_and_decay_allows_long_range_content_grouping():
         _, _, _, ids_high, _ = g_high(h, coords)
     assert int(ids_low[0, 15]) == int(ids_low[0, 0])
     assert int(ids_high[0, 15]) != int(ids_high[0, 0])
+
+
+def test_background_global_summary_and_mass_balance():
+    """Distant background must be retained globally, without forced 1/K mass."""
+    for bad in ({'grouping_bg_sink': 1}, {'grouping_bg_sink': True},
+                {'grouping_bg_sink': True, 'grouping_mode': 'dynamic_merge', 'num_slots': 1}):
+        with pytest.raises(ValueError):cfg(**bad)
+    with pytest.raises(ValueError):DynamicHiTGrouper(4,4,1,bg_sink=True)
+    g=DynamicHiTGrouper(4,4,2,temperature=.2,spatial_scale=16.,bg_sink=True)
+    with torch.no_grad():
+        g.key_proj.weight.copy_(torch.eye(4));g.value_proj.weight.copy_(torch.eye(4))
+        g.slot_queries.zero_();g.slot_queries[0,1]=1;g.slot_queries[1,0]=1
+    h=torch.zeros(1,5,4);h[0,:4,0]=1;h[0,4,1]=1
+    coords=torch.tensor([[[0.,0.],[1.,0.],[0.,1.],[1.,1.],[0.,.5]]])
+    groups,centers,a,ids,aux=g(h,coords)
+    assert torch.equal(ids,torch.tensor([[1,1,1,1,0]]))
+    # Preserving weighted pool and centroid, with all N patches in mass denominator.
+    values=g.value_proj(g.in_norm(h));means=a/a.sum(-1,keepdim=True).clamp_min(1e-6)
+    torch.testing.assert_close(groups,means@values)
+    torch.testing.assert_close(centers,means@coords)
+    assert groups[0,-1,0]>groups[0,-1,1] and aux<1e-5
+    # More than .85 background invokes the gentle cap, not uniform 1/K forcing.
+    all_bg=h[:,:4].repeat(1,5,1);xy=coords[:,:4].repeat(1,5,1)
+    _,_,a,_,penalty=g(all_bg,xy)
+    mass_bg=a[:,-1].mean(1)
+    torch.testing.assert_close(penalty,torch.relu(mass_bg-.85).square().mean())
+    assert mass_bg.item()>.85 and penalty>0
+
+
+@pytest.mark.parametrize('allow_skip',[False,True])
+def test_background_registers_decoder_and_masked_path(allow_skip):
+    """Registers may not enlarge K or break symmetric/masked decoding gradients."""
+    m=ae(grouping_bg_sink=True,n_registers=4)
+    x=torch.rand(2,3,32,32,requires_grad=True)
+    p,c=m.encoder.encode_with_cache(x)
+    assert p.tokens.shape==(2,8,48) and c.lv1_assign.shape==(2,8,64)
+    with torch.no_grad():assert torch.equal(m.encoder(x).tokens,p.tokens)
+    rec=m.decoder(p.tokens,c,allow_skip=allow_skip)
+    (rec.square().mean()+.1*c.aux_loss).backward()
+    for name,param in m.encoder.grouper.named_parameters():
+        assert param.grad is not None and torch.isfinite(param.grad).all() and param.grad.abs().sum()>0,name
+    reg=m.encoder.lv3_registers
+    assert reg.grad is not None and torch.isfinite(reg.grad).all() and reg.grad.abs().sum()>0
+    # Existing strict pixel-masking path also covers the combined register/bg route.
+    m.zero_grad();x.grad=None
+    out,pkt,mask=m.masked_reconstruct(x,generator=torch.Generator().manual_seed(7))
+    pixels=mask.view(2,8,8).repeat_interleave(4,1).repeat_interleave(4,2)[:,None].expand_as(x)
+    changed=x.detach().clone();changed[pixels]=999.
+    other,_,_=m.masked_reconstruct(changed,generator=torch.Generator().manual_seed(7))
+    assert torch.equal(out,other) and pkt.tokens.shape==(2,8,48)
+    out.square().mean().backward();assert x.grad[pixels].abs().sum()==0
