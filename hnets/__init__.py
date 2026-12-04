@@ -10,12 +10,14 @@ _SESSION_EXPORTS=('SashConfig',)
 _CONTROL_EXPORTS=('CONTROL_VERSION','CONTROL_IDS','BOS_ID','MASK_ID','ROLE_SYSTEM_ID','ROLE_USER_ID','ROLE_ASSISTANT_ID','ROLE_OBS_ID','EOT_ID','CONTROL_VOCAB_SIZE','migrate_model_control_tokens','encode_dialogue_turns','collate_sft_batch')
 _EDIT_EXPORTS=('EditRecord','KnowledgeEditLayer','extract_hidden_key')
 _LEDGER_EXPORTS=('Provenance','MemoryRecord','SearchHit','DeletionReport','MemoryLedger','TaskRecord','TaskLedger')
-__all__=list(_MODEL_EXPORTS+_OPTIM_EXPORTS+_SESSION_EXPORTS+_CONTROL_EXPORTS+_EDIT_EXPORTS+_LEDGER_EXPORTS)
+_DECODE_EXPORTS=('router_threshold_override','contrastive_logits','generate_contrastive','BpeSample','DEFAULT_BPE_WEAKNESS_SUITE','evaluate_bpe_robustness')
+_REPLAY_EXPORTS=('ReplayCaseResult','DetectorCheckResult','ReplaySuiteReport','run_default_golden_suite')
+__all__=list(_MODEL_EXPORTS+_OPTIM_EXPORTS+_SESSION_EXPORTS+_CONTROL_EXPORTS+_EDIT_EXPORTS+_LEDGER_EXPORTS+_DECODE_EXPORTS+_REPLAY_EXPORTS)
 
 
 def __getattr__(name):
     if name not in __all__: raise AttributeError(name)
-    module=import_module('.model' if name in _MODEL_EXPORTS else '.optim' if name in _OPTIM_EXPORTS else '.multimodal_session' if name in _SESSION_EXPORTS else '.control_tokens' if name in _CONTROL_EXPORTS else '.edit_layer' if name in _EDIT_EXPORTS else '.memory_ledger',__name__)
+    module=import_module('.model' if name in _MODEL_EXPORTS else '.optim' if name in _OPTIM_EXPORTS else '.multimodal_session' if name in _SESSION_EXPORTS else '.control_tokens' if name in _CONTROL_EXPORTS else '.edit_layer' if name in _EDIT_EXPORTS else '.memory_ledger' if name in _LEDGER_EXPORTS else '.decoding_eval' if name in _DECODE_EXPORTS else '.golden_replay',__name__)
     value=getattr(module,name)
     globals()[name]=value
     return value

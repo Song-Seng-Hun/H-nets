@@ -780,6 +780,7 @@ class DynamicChunkRouter(nn.Module):
         self.hint_proj = nn.Linear(dim, 1, bias=True)
         self.cos_scale = nn.Parameter(torch.tensor(2.0))
         self.target_ratio = target_ratio
+        self.boundary_threshold: float = 0.5
         self.logit_cap = logit_cap
         self.is_byte_level = is_byte_level
         self.use_utf8_guard = is_byte_level and use_utf8_guard
@@ -813,7 +814,7 @@ class DynamicChunkRouter(nn.Module):
         p = torch.cat([valid[:, :1].float(), p[:, 1:]], dim=1)
         p = p * valid.float()
 
-        b_hard = ((p >= 0.5) & valid).float()
+        b_hard = ((p >= self.boundary_threshold) & valid).float()
         b = (b_hard - p.detach() + p) * valid.float()
 
         if self.use_utf8_guard and observed_ids is not None:
@@ -1866,7 +1867,7 @@ def _stream_stage(m: HNetStage, x, state, observed_id, byte_pos, cum_ratio, repl
         if count == 0:
             continuation = torch.cat([torch.zeros_like(continuation[:, :1]), continuation[:, 1:]], dim=1)
         p = p.masked_fill(continuation, 0.)
-    natural = p >= .5
+    natural = p >= router.boundary_threshold
     chosen = natural if replay is None or m.level_idx not in replay else replay[m.level_idx][row:row + 1, count:count + L].bool()
     b = p + (chosen.to(p.dtype) - p).detach()
     if trace is not None:
