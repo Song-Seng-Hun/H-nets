@@ -109,7 +109,7 @@ def test_full_v01_budget_and_shapes() -> None:
     assert pkt.valid.shape == (1, 32) and bool(pkt.valid.all())
     assert pkt.slot_coords.shape == (1, 32, 2)
     assert float(pkt.slot_coords.min()) >= 0.0 and float(pkt.slot_coords.max()) <= 1.0
-    assert pkt.attn_weights.shape == (1, 32, 64)
+    assert pkt.attn_weights.shape == (1, 32, 256)
     assert proj.shape == (1, 32, 1024)
     assert torch.isfinite(pkt.tokens).all() and torch.isfinite(proj).all()
 
@@ -376,6 +376,7 @@ def test_codex_f5_f6_regressions() -> None:
         h1=cache.h1.detach(),
         h2=h2_probe,
         attn_weights=cache.attn_weights.detach(),
+        lv1_assign=cache.lv1_assign.detach() if cache.lv1_assign is not None else None,
     )
     mask_none = torch.zeros(1, cache.h1.size(1), dtype=torch.bool)
     rec = ae.decoder(torch.zeros_like(pkt.tokens), cache_probe, allow_skip=True, skip_mask_lv1=mask_none)

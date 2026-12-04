@@ -76,7 +76,7 @@ class VisionJEPAConfig:
     sigreg_weight: float = .1
     aux_weight: float = .01
     ema_momentum: float = .996
-    h1_sigreg_weight: float = 0.0
+    h1_sigreg_weight: float = 0.1
 
     def __post_init__(self):
         if any(type(v) is not int or v < 1 for v in (self.predictor_dim,self.predictor_heads,self.predictor_depth,self.ssl_dim,self.sigreg_num_slices)):

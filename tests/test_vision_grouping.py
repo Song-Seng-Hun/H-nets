@@ -12,11 +12,14 @@ from hnets import group_boundary_mask,vision_recon_loss
 
 
 def cfg(**kw):
-    base=VisionHiTConfig(img_size=32,patch_size=4,d_lv1=16,d_lv2=32,d_lv3=48,
-                        heads_lv1=2,heads_lv2=4,heads_lv3=6,window_size=2,num_slots=8,ffn_mult=2.,
-                        encoder_downsample='pixelunshuffle',decoder_upsample='pixelshuffle',
-                        decoder_shifted_window=True,decoder_pixel_refine=True)
-    return replace(base,**kw)
+    params = dict(
+        img_size=32, patch_size=4, d_lv1=16, d_lv2=32, d_lv3=48,
+        heads_lv1=2, heads_lv2=4, heads_lv3=6, window_size=2, num_slots=8, ffn_mult=2.,
+        encoder_downsample='pixelunshuffle', decoder_upsample='pixelshuffle',
+        decoder_shifted_window=True, decoder_pixel_refine=True,
+    )
+    params.update(kw)
+    return VisionHiTConfig(**params)
 
 
 def ae(mode='dynamic_merge',**kw):
@@ -25,7 +28,8 @@ def ae(mode='dynamic_merge',**kw):
 
 
 def test_fixed_defaults_and_config_validation():
-    assert VisionHiTConfig().grouping_mode=='fixed'
+    default = VisionHiTConfig()
+    assert default.grouping_mode == 'dynamic_merge' and default.grouping_dc_residual is True and default.n_registers == 4
     m=ae('fixed');assert m.encoder.grouper is None and m.decoder.lv3_to_lv1 is None
     assert not any('grouper' in k or 'lv3_to_lv1' in k for k in m.state_dict())
     with torch.no_grad():pkt,c=m.encoder.encode_with_cache(torch.rand(1,3,32,32))
@@ -171,7 +175,7 @@ def test_low_spatial_penalty_and_decay_allows_long_range_content_grouping():
 
 def test_background_global_summary_and_mass_balance():
     """Distant background must be retained globally, without forced 1/K mass."""
-    for bad in ({'grouping_bg_sink': 1}, {'grouping_bg_sink': True},
+    for bad in ({'grouping_bg_sink': 1}, {'grouping_bg_sink': True, 'grouping_mode': 'fixed'},
                 {'grouping_bg_sink': True, 'grouping_mode': 'dynamic_merge', 'num_slots': 1}):
         with pytest.raises(ValueError):cfg(**bad)
     with pytest.raises(ValueError):DynamicHiTGrouper(4,4,1,bg_sink=True)
@@ -224,7 +228,7 @@ def test_dc_residual_slot0_contract_and_gradients():
     """Slot 0 holds global DC mean; slots 1..K-1 hold residual detail clusters."""
     for bad in (
         {"grouping_dc_residual": 1},
-        {"grouping_dc_residual": True},
+        {"grouping_dc_residual": True, "grouping_mode": "fixed"},
         {"grouping_dc_residual": True, "grouping_mode": "dynamic_merge", "num_slots": 1},
         {"grouping_dc_residual": True, "grouping_bg_sink": True, "grouping_mode": "dynamic_merge"},
     ):

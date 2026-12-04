@@ -52,26 +52,36 @@ class VisionHiTConfig:
     num_slots: int = 32
     ffn_mult: float = 2.667
     gate_mode: str = "elem"  # "elem" or "none"
-    n_registers: int = 0
+    n_registers: int = 4
     dropout: float = 0.0
     adapter_init_scale: float = 0.1
     with_decoder: bool = False
     skip_scale: float = 1.0
-    grouping_mode: str = "fixed"
+    grouping_mode: str = "dynamic_merge"
     grouping_temperature: float = 1.0
-    grouping_spatial_scale: float = 16.0
-    grouping_spatial_decay: float = 1.0
-    encoder_downsample: str = "avgpool"
-    decoder_upsample: str = "repeat"
-    decoder_shifted_window: bool = False
-    decoder_pixel_refine: bool = False
+    grouping_spatial_scale: float = 2.0
+    grouping_spatial_decay: float = 0.25
+    encoder_downsample: str = "pixelunshuffle"
+    decoder_upsample: str = "pixelshuffle"
+    decoder_shifted_window: bool = True
+    decoder_pixel_refine: bool = True
     decoder_group_rel_pos: bool = False
     grouping_bg_sink: bool = False
-    grouping_dc_residual: bool = False
+    grouping_dc_residual: Optional[bool] = None
 
     def __post_init__(self) -> None:
-        if type(self.grouping_bg_sink) is not bool or type(self.grouping_dc_residual) is not bool:
-            raise ValueError("grouping_bg_sink and grouping_dc_residual must be bool")
+        if type(self.grouping_bg_sink) is not bool:
+            raise ValueError("grouping_bg_sink must be bool")
+        if self.grouping_dc_residual is None:
+            auto_dc = (
+                self.grouping_mode == "dynamic_merge"
+                and not self.grouping_bg_sink
+                and type(self.num_slots) is int
+                and self.num_slots >= 2
+            )
+            object.__setattr__(self, "grouping_dc_residual", auto_dc)
+        elif type(self.grouping_dc_residual) is not bool:
+            raise ValueError("grouping_dc_residual must be bool")
         if self.grouping_bg_sink and self.grouping_dc_residual:
             raise ValueError("grouping_bg_sink and grouping_dc_residual are mutually exclusive")
         if (self.grouping_bg_sink or self.grouping_dc_residual) and (

@@ -49,7 +49,8 @@ def test_teacher_isolation_gradient_flow_and_ema(mode):
     assert loss.ndim==0 and torch.isfinite(loss)
     assert set(metrics)=={'jepa_loss','sigreg_loss','aux_loss','mask_ratio','total_loss','h1_sigreg_loss'}
     assert all(torch.is_tensor(v) and not v.requires_grad for v in metrics.values())
-    expected=metrics['jepa_loss']+m.jepa_cfg.sigreg_weight*metrics['sigreg_loss']+m.jepa_cfg.aux_weight*metrics['aux_loss']
+    expected=(metrics['jepa_loss']+m.jepa_cfg.sigreg_weight*metrics['sigreg_loss']
+              +m.jepa_cfg.aux_weight*metrics['aux_loss']+m.jepa_cfg.h1_sigreg_weight*metrics['h1_sigreg_loss'])
     torch.testing.assert_close(loss.detach(),expected)
     mask=outputs['target_mask']
     assert outputs['pred_h1'].shape==(2,64,16) and not outputs['target_h1'].requires_grad
@@ -131,7 +132,7 @@ def test_cpu_autocast_and_torch_free_package_import():
 def test_visible_h1_sigreg_background_registers_and_ema():
     """Visible-only regularizer must train h1 without reading hidden pixels; registers retain K."""
     from dataclasses import replace
-    v,j=configs('dynamic_merge');v=replace(v,grouping_bg_sink=True,n_registers=4)
+    v,j=configs('dynamic_merge');v=replace(v,grouping_bg_sink=True,grouping_dc_residual=False,n_registers=4)
     for bad in (-1.,float('nan'),float('inf'),True):
         with pytest.raises(ValueError):replace(j,h1_sigreg_weight=bad)
     m=VisionJEPAModel(v,replace(j,h1_sigreg_weight=.1)).train()
@@ -164,7 +165,7 @@ def test_visible_h1_sigreg_background_registers_and_ema():
 def test_h1_sigreg_disabled_has_no_extra_rng_or_parameters():
     """Disabled option must preserve objective/RNG and checkpoint parameter names."""
     from dataclasses import replace
-    v,j=configs('dynamic_merge');a=VisionJEPAModel(v,j)
+    v,j=configs('dynamic_merge');a=VisionJEPAModel(v,replace(j,h1_sigreg_weight=0.))
     b=VisionJEPAModel(v,replace(j,h1_sigreg_weight=0.))
     b.load_state_dict(a.state_dict(),strict=True)
     x=torch.rand(2,3,32,32);mask=block_patch_mask(2,(8,8))

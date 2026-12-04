@@ -12,10 +12,13 @@ from hnets import charbonnier_loss,edge_gradient_loss,fft_amplitude_loss,vision_
 
 
 def cfg(**kw):
-    base=VisionHiTConfig(img_size=32,patch_size=4,d_lv1=16,d_lv2=32,d_lv3=48,
-                        heads_lv1=2,heads_lv2=4,heads_lv3=6,window_size=2,num_slots=4,
-                        ffn_mult=2.,with_decoder=True)
-    return replace(base,**kw)
+    params = dict(
+        img_size=32, patch_size=4, d_lv1=16, d_lv2=32, d_lv3=48,
+        heads_lv1=2, heads_lv2=4, heads_lv3=6, window_size=2, num_slots=4,
+        ffn_mult=2., with_decoder=True,
+    )
+    params.update(kw)
+    return VisionHiTConfig(**params)
 
 
 def ae(**kw):
@@ -25,8 +28,8 @@ def ae(**kw):
 
 def test_default_config_and_refine_identity():
     default=VisionHiTConfig()
-    assert default.decoder_upsample=='repeat' and not default.decoder_shifted_window and not default.decoder_pixel_refine
-    m=ae();refined=ae(decoder_pixel_refine=True)
+    assert default.decoder_upsample=='pixelshuffle' and default.decoder_shifted_window and default.decoder_pixel_refine
+    m=ae(decoder_pixel_refine=False);refined=ae(decoder_pixel_refine=True)
     # Deliberate additive-module comparison: only newly introduced refine keys
     # may be absent, and all shared weights come from the same original model.
     state=refined.load_state_dict(m.state_dict(),strict=False)
@@ -172,7 +175,7 @@ def test_zero_shift_window_disables_additional_decoder_stages():
 def test_encoder_pixelunshuffle_preserves_subpatch_distinctness_and_parity():
     with pytest.raises(ValueError):
         VisionHiTConfig(img_size=32, patch_size=4, window_size=2, encoder_downsample="bad")
-    m = ae(encoder_downsample="pixelunshuffle", decoder_upsample="pixelshuffle", decoder_shifted_window=True, decoder_pixel_refine=True)
+    m = ae(grouping_mode="fixed", encoder_downsample="pixelunshuffle", decoder_upsample="pixelshuffle", decoder_shifted_window=True, decoder_pixel_refine=True)
     assert m.encoder.lv1_to_lv2[1].in_features == 4 * m.cfg.d_lv1
     x = torch.rand(2, 3, 32, 32, requires_grad=True)
     rec, pkt = m.reconstruct(x, allow_skip=False)
