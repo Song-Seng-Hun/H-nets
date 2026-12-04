@@ -57,11 +57,14 @@ class VisionHiTConfig:
     adapter_init_scale: float = 0.1
     with_decoder: bool = False
     skip_scale: float = 1.0
+    encoder_downsample: str = "avgpool"
     decoder_upsample: str = "repeat"
     decoder_shifted_window: bool = False
     decoder_pixel_refine: bool = False
 
     def __post_init__(self) -> None:
+        if self.encoder_downsample not in ("avgpool", "pixelunshuffle"):
+            raise ValueError("encoder_downsample must be avgpool or pixelunshuffle")
         if self.decoder_upsample not in ("repeat", "pixelshuffle"):
             raise ValueError("decoder_upsample must be repeat or pixelshuffle")
         if type(self.decoder_shifted_window) is not bool or type(self.decoder_pixel_refine) is not bool:
@@ -302,7 +305,8 @@ class VisionHiTEncoder(nn.Module):
         self.cfg = cfg
         self.patch_embed = PatchEmbed3D(cfg.in_chans, cfg.d_lv1, cfg.patch_size, cfg.t_patch)
         self.lv1_stage = WindowVisionStage(cfg.d_lv1, cfg.heads_lv1, cfg.window_size, cfg.ffn_mult, cfg.gate_mode)
-        self.lv1_to_lv2 = nn.Sequential(RMSNorm(cfg.d_lv1), nn.Linear(cfg.d_lv1, cfg.d_lv2, bias=False))
+        down_in_dim = cfg.d_lv1 * (4 if cfg.encoder_downsample == "pixelunshuffle" else 1)
+        self.lv1_to_lv2 = nn.Sequential(RMSNorm(down_in_dim), nn.Linear(down_in_dim, cfg.d_lv2, bias=False))
         self.lv2_stage = WindowVisionStage(cfg.d_lv2, cfg.heads_lv2, cfg.window_size, cfg.ffn_mult, cfg.gate_mode)
         self.resampler = FixedQueryResampler(cfg.d_lv2, cfg.d_lv3, cfg.num_slots, cfg.heads_lv3)
         self.lv3_block = BidirectionalAttnBlock(cfg.d_lv3, cfg.heads_lv3, cfg.ffn_mult, cfg.gate_mode)
@@ -312,6 +316,17 @@ class VisionHiTEncoder(nn.Module):
             else None
         )
         self.out_norm = RMSNorm(cfg.d_lv3)
+
+    def _downsample_lv1(self, h1: torch.Tensor, Hp: int, Wp: int) -> Tuple[torch.Tensor, int, int]:
+        B = h1.size(0)
+        H2, W2 = Hp // 2, Wp // 2
+        if self.cfg.encoder_downsample == "pixelunshuffle":
+            h1_2d = h1.view(B, H2, 2, W2, 2, self.cfg.d_lv1).permute(0, 1, 3, 2, 4, 5)
+            h2 = self.lv1_to_lv2(h1_2d.reshape(B, H2 * W2, 4 * self.cfg.d_lv1))
+        else:
+            h1_2d = h1.view(B, H2, 2, W2, 2, self.cfg.d_lv1).mean(dim=(2, 4))
+            h2 = self.lv1_to_lv2(h1_2d.reshape(B, H2 * W2, self.cfg.d_lv1))
+        return h2, H2, W2
 
     def forward(
         self,
@@ -329,10 +344,8 @@ class VisionHiTEncoder(nn.Module):
         pos1 = make_2d_sincos_pos_embed(Hp, Wp, self.cfg.d_lv1, tokens.device, tokens.dtype)
         h1 = self.lv1_stage(tokens + pos1, (Hp, Wp))
 
-        # Fixed 2x2 cell pooling: [B, Hp*Wp, d1] -> [B, (Hp/2)*(Wp/2), d2]
-        h1_2d = h1.view(B, Hp // 2, 2, Wp // 2, 2, self.cfg.d_lv1).mean(dim=(2, 4))
-        H2, W2 = Hp // 2, Wp // 2
-        h2 = self.lv1_to_lv2(h1_2d.reshape(B, H2 * W2, self.cfg.d_lv1))
+        # 2x2 spatial downsampling: [B, Hp*Wp, d1] -> [B, (Hp/2)*(Wp/2), d2]
+        h2, H2, W2 = self._downsample_lv1(h1, Hp, Wp)
         pos2 = make_2d_sincos_pos_embed(H2, W2, self.cfg.d_lv2, h2.device, h2.dtype)
         h2 = self.lv2_stage(h2 + pos2, (H2, W2))
 
@@ -380,9 +393,7 @@ class VisionHiTEncoder(nn.Module):
             t_in = t_in + time_emb[:, None, :].to(t_in.dtype)
         h1 = self.lv1_stage(t_in, (Hp, Wp))
 
-        h1_2d = h1.view(B, Hp // 2, 2, Wp // 2, 2, self.cfg.d_lv1).mean(dim=(2, 4))
-        H2, W2 = Hp // 2, Wp // 2
-        h2 = self.lv1_to_lv2(h1_2d.reshape(B, H2 * W2, self.cfg.d_lv1))
+        h2, H2, W2 = self._downsample_lv1(h1, Hp, Wp)
         pos2 = make_2d_sincos_pos_embed(H2, W2, self.cfg.d_lv2, h2.device, h2.dtype)
         h2 = self.lv2_stage(h2 + pos2, (H2, W2))
 

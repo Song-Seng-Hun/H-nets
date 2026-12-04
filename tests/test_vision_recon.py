@@ -167,3 +167,18 @@ def test_zero_shift_window_disables_additional_decoder_stages():
     with torch.no_grad():
         a,_=m.reconstruct(image);b,_=other.reconstruct(image)
     assert torch.equal(a,b)
+
+
+def test_encoder_pixelunshuffle_preserves_subpatch_distinctness_and_parity():
+    with pytest.raises(ValueError):
+        VisionHiTConfig(img_size=32, patch_size=4, window_size=2, encoder_downsample="bad")
+    m = ae(encoder_downsample="pixelunshuffle", decoder_upsample="pixelshuffle", decoder_shifted_window=True, decoder_pixel_refine=True)
+    assert m.encoder.lv1_to_lv2[1].in_features == 4 * m.cfg.d_lv1
+    x = torch.rand(2, 3, 32, 32, requires_grad=True)
+    rec, pkt = m.reconstruct(x, allow_skip=False)
+    pkt_fwd = m.encoder(x)
+    assert torch.allclose(pkt.tokens, pkt_fwd.tokens, atol=1e-6)
+    loss, _ = vision_recon_loss(rec, x.detach(), fft_weight=0.0)
+    loss.backward()
+    assert m.encoder.lv1_to_lv2[1].weight.grad is not None and torch.isfinite(m.encoder.lv1_to_lv2[1].weight.grad).all()
+    assert m.encoder.lv1_to_lv2[1].weight.grad.abs().sum() > 0
