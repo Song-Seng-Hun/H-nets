@@ -160,6 +160,20 @@ class VisionHierarchyCache:
     aux_loss: Optional[torch.Tensor] = None    # differentiable soft load balance
 
 
+@dataclass(frozen=True)
+class VisionStreamState:
+    """Detached streaming state for temporal slot carry-over and delta compute skip."""
+
+    grid_lv1: Tuple[int, int]
+    prev_frame: torch.Tensor
+    prev_h1: torch.Tensor
+    prev_packet: VisionPacket
+    slot_queries: Optional[torch.Tensor] = None
+    slot_centers: Optional[torch.Tensor] = None
+    skipped_windows: int = 0
+    total_windows: int = 0
+
+
 def make_2d_sincos_pos_embed(grid_h: int, grid_w: int, dim: int, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
     """Build deterministic 2D sin-cos positional embeddings [1, grid_h * grid_w, dim]."""
     if dim % 4 != 0:
@@ -299,6 +313,37 @@ class WindowVisionStage(nn.Module):
         if shift: y = torch.roll(y.reshape(B, H, W, D), (shift, shift), dims=(1, 2)).reshape(B, N, D)
         return y
 
+    def forward_masked(
+        self,
+        x: torch.Tensor,
+        grid_hw: Tuple[int, int],
+        prev_h: torch.Tensor,
+        active_win_mask: torch.Tensor,
+    ) -> torch.Tensor:
+        """Compute window attention only on active windows; reuse prev_h on static windows."""
+        if self.shift_size != 0:
+            raise ValueError("forward_masked requires shift_size=0")
+        B, N, D = x.shape
+        H, W = grid_hw
+        ws = self.window_size
+        if H * W != N or H % ws != 0 or W % ws != 0:
+            raise ValueError(f"Grid ({H}, {W}) incompatible with N={N} and window_size={ws}")
+        gh, gw = H // ws, W // ws
+        if prev_h.shape != x.shape or prev_h.device != x.device:
+            raise ValueError("prev_h must match x shape and device")
+        if active_win_mask.shape != (B, gh, gw) or active_win_mask.dtype != torch.bool or active_win_mask.device != x.device:
+            raise ValueError("active_win_mask must be bool [B, H//ws, W//ws] on x device")
+        if bool(active_win_mask.all()):
+            return self.forward(x, grid_hw)
+        if not bool(active_win_mask.any()):
+            return prev_h.to(dtype=x.dtype)
+        x_win = x.view(B, gh, ws, gw, ws, D).permute(0, 1, 3, 2, 4, 5).reshape(B * gh * gw, ws * ws, D)
+        prev_win = prev_h.to(dtype=x.dtype).view(B, gh, ws, gw, ws, D).permute(0, 1, 3, 2, 4, 5).reshape(B * gh * gw, ws * ws, D)
+        flat_mask = active_win_mask.reshape(-1)
+        out_win = prev_win.clone()
+        out_win[flat_mask] = self.block(x_win[flat_mask])
+        return out_win.view(B, gh, gw, ws, ws, D).permute(0, 1, 3, 2, 4, 5).reshape(B, N, D)
+
 
 class FixedQueryResampler(nn.Module):
     """Fixed-K cross-attention resampler preserving normalized 2D slot coordinates."""
@@ -399,7 +444,16 @@ class DynamicHiTGrouper(nn.Module):
         cols = active_slots // rows
         self.register_buffer("anchors", make_grid_coords(rows, cols, torch.device('cpu'), torch.float32)[0])
 
-    def _forward_dc_residual(self, h1: torch.Tensor, coords1: torch.Tensor):
+    def _forward_dc_residual(
+        self,
+        h1: torch.Tensor,
+        coords1: torch.Tensor,
+        *,
+        prev_queries: Optional[torch.Tensor] = None,
+        prev_centers: Optional[torch.Tensor] = None,
+        carry_alpha: float = 0.0,
+        return_state: bool = False,
+    ):
         """Slot 0 = global DC mean; slots 1..K-1 = dynamic detail clusters over residuals."""
         with torch.autocast(device_type=h1.device.type, enabled=False):
             features = self.in_norm(h1).float()
@@ -412,13 +466,24 @@ class DynamicHiTGrouper(nn.Module):
             values_resid = values_full - dc_slot
 
             coords = coords1.float()
-            centers_fg = self.anchors.float()[None].expand(B, -1, -1)
+            anchors = self.anchors.float()[None].expand(B, -1, -1)
             spatial_scale = F.softplus(self.log_spatial_scale.float()).clamp(0.0, 64.0)
             content_scale = F.softplus(self.log_content_scale.float()).clamp(0.1, 32.0)
-            distance = (centers_fg[:, :, None] - coords[:, None]).square().sum(-1)
-            seeds_fg = torch.softmax(-spatial_scale * distance, dim=-1) @ keys_resid
             prototypes_fg = F.normalize(self.slot_queries.float(), dim=-1, eps=1e-6)[None]
-            queries_fg = F.normalize(seeds_fg + 0.1 * prototypes_fg, dim=-1, eps=1e-6)
+            if prev_queries is not None and prev_centers is not None and carry_alpha > 0.0:
+                centers_fg = carry_alpha * prev_centers.float() + (1.0 - carry_alpha) * anchors
+                distance = (centers_fg[:, :, None] - coords[:, None]).square().sum(-1)
+                seeds_fg = torch.softmax(-spatial_scale * distance, dim=-1) @ keys_resid
+                queries_fg = F.normalize(
+                    carry_alpha * prev_queries.float() + (1.0 - carry_alpha) * seeds_fg + 0.1 * prototypes_fg,
+                    dim=-1,
+                    eps=1e-6,
+                )
+            else:
+                centers_fg = anchors
+                distance = (centers_fg[:, :, None] - coords[:, None]).square().sum(-1)
+                seeds_fg = torch.softmax(-spatial_scale * distance, dim=-1) @ keys_resid
+                queries_fg = F.normalize(seeds_fg + 0.1 * prototypes_fg, dim=-1, eps=1e-6)
             temperature = min(max(self.temperature, torch.finfo(torch.float32).tiny), torch.finfo(torch.float32).max)
 
             for iteration in range(2):
@@ -441,7 +506,51 @@ class DynamicHiTGrouper(nn.Module):
             group_ids = 1 + assign_fg.argmax(dim=1)
             usage_fg = mass_fg.squeeze(-1) / N
             balance_loss = (usage_fg * F_slots - 1.0).square().mean()
+            if return_state:
+                next_q = F.normalize(means_fg @ keys_resid, dim=-1, eps=1e-6).detach()
+                next_c = centers_fg.detach()
+                return groups.to(h1.dtype), centers.to(h1.dtype), assignment, group_ids, balance_loss, next_q, next_c
         return groups.to(h1.dtype), centers.to(h1.dtype), assignment, group_ids, balance_loss
+
+    def forward_with_state(
+        self,
+        h1: torch.Tensor,
+        coords1: torch.Tensor,
+        *,
+        prev_queries: Optional[torch.Tensor] = None,
+        prev_centers: Optional[torch.Tensor] = None,
+        carry_alpha: float = 0.8,
+    ):
+        """Run dynamic grouping with optional temporal carry-over state from t-1."""
+        if h1.ndim != 3 or h1.size(0) < 1 or h1.size(1) < 1 or not h1.is_floating_point():
+            raise ValueError("grouper requires floating [B,N1,D1]")
+        if coords1.shape != (h1.size(0), h1.size(1), 2) or coords1.device != h1.device or not coords1.is_floating_point():
+            raise ValueError("normalized floating coords1 must match [B,N1,2] and device")
+        if isinstance(carry_alpha, bool) or not isinstance(carry_alpha, (int, float)) or not math.isfinite(carry_alpha) or not (0.0 <= carry_alpha <= 1.0):
+            raise ValueError("carry_alpha must be finite in [0, 1]")
+        if (prev_queries is None) != (prev_centers is None):
+            raise ValueError("prev_queries and prev_centers must both be provided or both be None")
+        active_slots = self.num_slots - 1 if self.dc_residual else self.num_slots
+        if prev_queries is not None:
+            expected_q = (h1.size(0), active_slots, self.slot_queries.size(1))
+            expected_c = (h1.size(0), active_slots, 2)
+            if prev_queries.shape != expected_q or prev_queries.device != h1.device or not prev_queries.is_floating_point():
+                raise ValueError(f"prev_queries must match {expected_q} on h1 device")
+            if prev_centers.shape != expected_c or prev_centers.device != h1.device or not prev_centers.is_floating_point():
+                raise ValueError(f"prev_centers must match {expected_c} on h1 device")
+        if self.dc_residual:
+            return self._forward_dc_residual(
+                h1, coords1, prev_queries=prev_queries, prev_centers=prev_centers,
+                carry_alpha=float(carry_alpha), return_state=True,
+            )
+        groups, centers, assignment, group_ids, balance_loss = self.forward(h1, coords1)
+        with torch.autocast(device_type=h1.device.type, enabled=False):
+            features = self.in_norm(h1).float()
+            keys = F.normalize(F.linear(features, self.key_proj.weight.float()), dim=-1, eps=1e-6)
+            means = assignment / assignment.sum(-1, keepdim=True).clamp_min(1e-6)
+            next_q = F.normalize(means @ keys, dim=-1, eps=1e-6).detach()
+            next_c = centers.float().detach()
+        return groups, centers, assignment, group_ids, balance_loss, next_q, next_c
 
     def forward(self, h1: torch.Tensor, coords1: torch.Tensor):
         if h1.ndim != 3 or h1.size(0) < 1 or h1.size(1) < 1 or not h1.is_floating_point():
@@ -805,6 +914,193 @@ class VisionHiTEncoder(nn.Module):
             aux_loss=aux_loss,
         )
         return pkt, cache
+
+    def encode_stream_step(
+        self,
+        image: torch.Tensor,
+        state: Optional[VisionStreamState] = None,
+        *,
+        carry_alpha: float = 0.8,
+        frame_delta_tau: float = 0.0,
+        window_delta_tau: float = 0.0,
+        frame_id: int = 0,
+        capture_time: float = 0.0,
+        available_at: float = 0.0,
+        source_id: str = "screen",
+    ) -> Tuple[VisionPacket, VisionStreamState]:
+        """Encode one video frame with temporal slot carry-over and optional delta skip.
+
+        Passing state=None matches forward() bit-for-bit on frame 0.
+        frame_delta_tau / window_delta_tau compare mean L1 pixel change against state.prev_frame.
+        """
+        if image.ndim == 5 and image.size(2) == 1:
+            frame = image.squeeze(2)
+        elif image.ndim == 4:
+            frame = image
+        else:
+            raise ValueError(f"encode_stream_step expects [B,C,H,W] or [B,C,1,H,W], got {tuple(image.shape)}")
+        for name, val in (("frame_delta_tau", frame_delta_tau), ("window_delta_tau", window_delta_tau)):
+            if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val) or val < 0.0:
+                raise ValueError(f"{name} must be finite and non-negative")
+        if isinstance(carry_alpha, bool) or not isinstance(carry_alpha, (int, float)) or not math.isfinite(carry_alpha) or not (0.0 <= carry_alpha <= 1.0):
+            raise ValueError("carry_alpha must be finite in [0, 1]")
+
+        B, C, H, W = frame.shape
+        if C != self.cfg.in_chans or (H, W) != self.cfg.img_hw:
+            raise ValueError(f"Expected frame channels={self.cfg.in_chans} and hw={self.cfg.img_hw}, got {(C, H, W)}")
+        Hp, Wp = H // self.cfg.patch_size, W // self.cfg.patch_size
+        ws = self.cfg.window_size
+        gh, gw = Hp // ws, Wp // ws
+        total_wins = B * gh * gw
+
+        if state is not None:
+            if not isinstance(state, VisionStreamState):
+                raise ValueError("state must be a VisionStreamState or None")
+            if state.prev_frame.shape != frame.shape or state.prev_frame.device != frame.device:
+                raise ValueError("state.prev_frame must match frame shape and device")
+            if state.grid_lv1 != (Hp, Wp):
+                raise ValueError("state.grid_lv1 does not match frame grid")
+
+        # 1. Optional full-frame delta skip for static/pause frames
+        active_win_mask: Optional[torch.Tensor] = None
+        skipped_wins = 0
+        if state is not None and (frame_delta_tau > 0.0 or window_delta_tau > 0.0):
+            diff = (frame.float() - state.prev_frame.float()).abs().mean(dim=1)  # [B, H, W]
+            if frame_delta_tau > 0.0 and bool((diff.mean(dim=(1, 2)) < frame_delta_tau).all()):
+                reused_pkt = replace(
+                    state.prev_packet,
+                    frame_id=frame_id,
+                    capture_time=capture_time,
+                    available_at=available_at,
+                    source_id=source_id,
+                )
+                next_state = VisionStreamState(
+                    grid_lv1=(Hp, Wp),
+                    prev_frame=frame.detach(),
+                    prev_h1=state.prev_h1,
+                    prev_packet=reused_pkt,
+                    slot_queries=state.slot_queries,
+                    slot_centers=state.slot_centers,
+                    skipped_windows=total_wins,
+                    total_windows=total_wins,
+                )
+                return reused_pkt, next_state
+            if window_delta_tau > 0.0:
+                win_h, win_w = ws * self.cfg.patch_size, ws * self.cfg.patch_size
+                win_delta = diff.view(B, gh, win_h, gw, win_w).mean(dim=(2, 4))
+                active_win_mask = win_delta >= window_delta_tau
+                skipped_wins = int((~active_win_mask).sum().item())
+
+        # 2. PatchEmbed + WindowVisionStage (masked on changed windows when delta skip active)
+        tokens, (Tp, _, _) = self.patch_embed(frame)
+        if Tp != 1:
+            raise ValueError(f"encode_stream_step expects T'=1, got T'={Tp}")
+        pos1 = make_2d_sincos_pos_embed(Hp, Wp, self.cfg.d_lv1, tokens.device, tokens.dtype)
+        t_in = tokens + pos1
+        if active_win_mask is not None and state is not None:
+            h1 = self.lv1_stage.forward_masked(t_in, (Hp, Wp), state.prev_h1, active_win_mask)
+        else:
+            h1 = self.lv1_stage(t_in, (Hp, Wp))
+
+        # 3. Grouping with optional temporal slot seed carry-over
+        next_q = next_c = None
+        if self.grouper is None:
+            h2, H2, W2 = self._downsample_lv1(h1, Hp, Wp)
+            pos2 = make_2d_sincos_pos_embed(H2, W2, self.cfg.d_lv2, h2.device, h2.dtype)
+            h2 = self.lv2_stage(h2 + pos2, (H2, W2))
+            coords2 = make_grid_coords(H2, W2, h2.device, h2.dtype).expand(B, -1, -1)
+            slots, slot_coords, attn_weights = self.resampler(h2, coords2)
+        else:
+            coords = make_grid_coords(Hp, Wp, h1.device, h1.dtype).expand(B, -1, -1)
+            slots, slot_coords, assignment, _, _, next_q, next_c = self.grouper.forward_with_state(
+                h1,
+                coords,
+                prev_queries=None if state is None else state.slot_queries,
+                prev_centers=None if state is None else state.slot_centers,
+                carry_alpha=carry_alpha,
+            )
+            attn_weights = assignment / assignment.sum(-1, keepdim=True).clamp_min(1e-6)
+
+        if self.lv3_registers is not None:
+            regs = self.lv3_registers.expand(B, -1, -1).to(slots.dtype)
+            lv3_out = self.lv3_block(torch.cat([regs, slots], dim=1))[:, self.cfg.n_registers :]
+        else:
+            lv3_out = self.lv3_block(slots)
+
+        out_tokens = self.out_norm(lv3_out)
+        valid = torch.ones((B, self.cfg.num_slots), device=out_tokens.device, dtype=torch.bool)
+        pkt = VisionPacket(
+            tokens=out_tokens,
+            valid=valid,
+            slot_coords=slot_coords,
+            attn_weights=attn_weights,
+            frame_id=frame_id,
+            capture_time=capture_time,
+            available_at=available_at,
+            source_id=source_id,
+        )
+        next_state = VisionStreamState(
+            grid_lv1=(Hp, Wp),
+            prev_frame=frame.detach(),
+            prev_h1=h1.detach(),
+            prev_packet=replace(
+                pkt,
+                tokens=pkt.tokens.detach(),
+                slot_coords=pkt.slot_coords.detach(),
+                attn_weights=None if pkt.attn_weights is None else pkt.attn_weights.detach(),
+            ),
+            slot_queries=next_q,
+            slot_centers=next_c,
+            skipped_windows=skipped_wins,
+            total_windows=total_wins,
+        )
+        return pkt, next_state
+
+    def encode_video(
+        self,
+        video: torch.Tensor,
+        *,
+        carry_alpha: float = 0.8,
+        frame_delta_tau: float = 0.0,
+        window_delta_tau: float = 0.0,
+        start_frame_id: int = 0,
+        fps: float = 30.0,
+        source_id: str = "screen",
+        state: Optional[VisionStreamState] = None,
+    ) -> Tuple[List[VisionPacket], VisionStreamState, Dict[str, float]]:
+        """Stream a [B, C, T, H, W] video clip through encode_stream_step."""
+        if video.ndim != 5 or video.size(2) < 1:
+            raise ValueError(f"encode_video expects nonempty [B,C,T,H,W], got {tuple(video.shape)}")
+        if isinstance(fps, bool) or not isinstance(fps, (int, float)) or not math.isfinite(fps) or fps <= 0.0:
+            raise ValueError("fps must be finite and positive")
+        packets: List[VisionPacket] = []
+        cur_state = state
+        tot_skip = 0
+        tot_wins = 0
+        T = video.size(2)
+        for t in range(T):
+            ts = float(start_frame_id + t) / float(fps)
+            pkt, cur_state = self.encode_stream_step(
+                video[:, :, t],
+                cur_state,
+                carry_alpha=carry_alpha,
+                frame_delta_tau=frame_delta_tau,
+                window_delta_tau=window_delta_tau,
+                frame_id=start_frame_id + t,
+                capture_time=ts,
+                available_at=ts,
+                source_id=source_id,
+            )
+            packets.append(pkt)
+            tot_skip += cur_state.skipped_windows
+            tot_wins += cur_state.total_windows
+        assert cur_state is not None
+        stats = {
+            "skip_ratio": float(tot_skip) / max(tot_wins, 1),
+            "skipped_windows": float(tot_skip),
+            "total_windows": float(tot_wins),
+        }
+        return packets, cur_state, stats
 
 
 class VisionHiTDecoder(nn.Module):

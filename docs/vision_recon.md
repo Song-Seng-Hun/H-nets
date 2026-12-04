@@ -345,3 +345,31 @@ CPU geometry/gradient/square-parity checks do not verify background-classificati
 retention. Keep Gemini's 2k JEPA split/probe/budget fixed to check that separately;
 the short recon-only pilot's background drop is retained evidence, not cleared
 by this API implementation. No GPU training or semantic-quality claim here.
+
+
+## Streaming video carry-over and delta temporal compression
+
+`VisionHiTEncoder` now provides `encode_stream_step(...)` and `encode_video(...)`
+with a detached `VisionStreamState` carrier, adding zero new parameters so all
+existing single-frame checkpoints remain strictly loadable (`strict=True`) and
+frame-0 output matches `forward()` bit-for-bit.
+
+- **Temporal slot seed carry-over (`carry_alpha`, default `0.8`)**: for
+  `dynamic_merge` (`dc_residual=True`), frame `t > 0` blends the detached
+  `(slot_queries, slot_centers)` from `t - 1` with fresh spatial seeds/anchors
+  before the two clustering steps. Reset the stream by passing `state=None` on
+  scene cuts or batch changes.
+- **Delta temporal compression (`frame_delta_tau`, `window_delta_tau`, default `0.0`)**:
+  compares mean L1 pixel difference against `state.prev_frame`. When
+  `frame_delta_tau > 0` and all batch frames are below threshold, the full frame
+  reuses `state.prev_packet` with refreshed timestamps/frame metadata. Otherwise,
+  when `window_delta_tau > 0`, `WindowVisionStage.forward_masked(...)` computes
+  window attention only on changed windows and copies cached `prev_h1` on static
+  windows. Both thresholds default to `0.0` (exact compute).
+- **Evidence & limits**: verified on CPU (`test_vision_video_stream.py`: frame-0
+  bit-exact parity, full-frame skip, partial-window skip isolation, `96x160`
+  rectangular clips, autograd finiteness) and a 600-step RTX 2060 pilot
+  (`UCF101-subset` + synthetic moving/pause clips) where carry-over + delta skip
+  improved moving-object slot stability (`38.3% -> 45.8-46.7%`), cut streaming
+  latency by `2.8x` (`59.3 -> 21.0 ms`), and skipped `24.9%` (real) / `91.8%`
+  (pause+move) windows. Threshold tuning for real noisy video remains caller-controlled.
