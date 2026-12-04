@@ -67,12 +67,17 @@ class VisionHiTConfig:
     decoder_pixel_refine: bool = False
     decoder_group_rel_pos: bool = False
     grouping_bg_sink: bool = False
+    grouping_dc_residual: bool = False
 
     def __post_init__(self) -> None:
-        if type(self.grouping_bg_sink) is not bool:
-            raise ValueError("grouping_bg_sink must be bool")
-        if self.grouping_bg_sink and (self.grouping_mode != "dynamic_merge" or type(self.num_slots) is not int or self.num_slots < 2):
-            raise ValueError("background summary requires dynamic_merge and at least two slots")
+        if type(self.grouping_bg_sink) is not bool or type(self.grouping_dc_residual) is not bool:
+            raise ValueError("grouping_bg_sink and grouping_dc_residual must be bool")
+        if self.grouping_bg_sink and self.grouping_dc_residual:
+            raise ValueError("grouping_bg_sink and grouping_dc_residual are mutually exclusive")
+        if (self.grouping_bg_sink or self.grouping_dc_residual) and (
+            self.grouping_mode != "dynamic_merge" or type(self.num_slots) is not int or self.num_slots < 2
+        ):
+            raise ValueError("background summary / DC-residual requires dynamic_merge and at least two slots")
         if self.grouping_mode not in ("fixed", "dynamic_merge"):
             raise ValueError("grouping_mode must be fixed or dynamic_merge")
         if isinstance(self.grouping_temperature, bool) or not isinstance(self.grouping_temperature, (int, float)) or not math.isfinite(self.grouping_temperature) or self.grouping_temperature <= 0:
@@ -336,6 +341,7 @@ class DynamicHiTGrouper(nn.Module):
         spatial_scale: float = 16.0,
         spatial_decay: float = 1.0,
         bg_sink: bool = False,
+        dc_residual: bool = False,
     ):
         super().__init__()
         if type(num_slots) is not int or num_slots < 1 or isinstance(temperature, bool) or not isinstance(temperature, (int, float)) or not math.isfinite(temperature) or temperature <= 0:
@@ -344,9 +350,14 @@ class DynamicHiTGrouper(nn.Module):
             raise ValueError("non-negative finite spatial_scale required")
         if isinstance(spatial_decay, bool) or not isinstance(spatial_decay, (int, float)) or not math.isfinite(spatial_decay) or not (0.0 <= spatial_decay <= 1.0):
             raise ValueError("spatial_decay must be finite in [0, 1]")
-        if type(bg_sink) is not bool or (bg_sink and num_slots < 2):
-            raise ValueError("bg_sink must be bool and requires at least two slots")
+        if type(bg_sink) is not bool or type(dc_residual) is not bool:
+            raise ValueError("bg_sink and dc_residual must be bool")
+        if bg_sink and dc_residual:
+            raise ValueError("bg_sink and dc_residual are mutually exclusive")
+        if (bg_sink or dc_residual) and num_slots < 2:
+            raise ValueError("bg_sink and dc_residual require at least two slots")
         self.bg_sink = bg_sink
+        self.dc_residual = dc_residual
         self.num_slots = num_slots
         self.temperature = float(temperature)
         self.spatial_decay = float(spatial_decay)
@@ -354,20 +365,67 @@ class DynamicHiTGrouper(nn.Module):
         self.in_norm = RMSNorm(in_dim)
         self.key_proj = nn.Linear(in_dim, key_dim, bias=False)
         self.value_proj = nn.Linear(in_dim, out_dim, bias=False)
-        self.slot_queries = nn.Parameter(torch.randn(num_slots, key_dim) * 0.02)
+        active_slots = num_slots - 1 if dc_residual else num_slots
+        self.slot_queries = nn.Parameter(torch.randn(active_slots, key_dim) * 0.02)
         self.log_content_scale = nn.Parameter(torch.tensor(4.0))
         sp_init = math.log(math.expm1(max(float(spatial_scale), 1e-4))) if spatial_scale < 20.0 else float(spatial_scale)
         self.log_spatial_scale = nn.Parameter(torch.tensor(sp_init))
-        rows = math.isqrt(num_slots)
-        while num_slots % rows: rows -= 1
-        cols = num_slots // rows
+        rows = math.isqrt(active_slots)
+        while active_slots % rows: rows -= 1
+        cols = active_slots // rows
         self.register_buffer("anchors", make_grid_coords(rows, cols, torch.device('cpu'), torch.float32)[0])
+
+    def _forward_dc_residual(self, h1: torch.Tensor, coords1: torch.Tensor):
+        """Slot 0 = global DC mean; slots 1..K-1 = dynamic detail clusters over residuals."""
+        with torch.autocast(device_type=h1.device.type, enabled=False):
+            features = self.in_norm(h1).float()
+            B, N, _ = features.shape
+            F_slots = self.num_slots - 1
+            feat_resid = features - features.mean(dim=1, keepdim=True)
+            keys_resid = F.normalize(F.linear(feat_resid, self.key_proj.weight.float()), dim=-1, eps=1e-6)
+            values_full = F.linear(features, self.value_proj.weight.float())
+            dc_slot = values_full.mean(dim=1, keepdim=True)
+            values_resid = values_full - dc_slot
+
+            coords = coords1.float()
+            centers_fg = self.anchors.float()[None].expand(B, -1, -1)
+            spatial_scale = F.softplus(self.log_spatial_scale.float()).clamp(0.0, 64.0)
+            content_scale = F.softplus(self.log_content_scale.float()).clamp(0.1, 32.0)
+            distance = (centers_fg[:, :, None] - coords[:, None]).square().sum(-1)
+            seeds_fg = torch.softmax(-spatial_scale * distance, dim=-1) @ keys_resid
+            prototypes_fg = F.normalize(self.slot_queries.float(), dim=-1, eps=1e-6)[None]
+            queries_fg = F.normalize(seeds_fg + 0.1 * prototypes_fg, dim=-1, eps=1e-6)
+            temperature = min(max(self.temperature, torch.finfo(torch.float32).tiny), torch.finfo(torch.float32).max)
+
+            for iteration in range(2):
+                step_spatial = spatial_scale * (self.spatial_decay ** iteration)
+                distance = (centers_fg[:, :, None] - coords[:, None]).square().sum(-1)
+                scores_fg = content_scale * (queries_fg @ keys_resid.transpose(1, 2)) - step_spatial * distance
+                assign_fg = torch.softmax((scores_fg - scores_fg.amax(dim=1, keepdim=True)) / temperature, dim=1)
+                mass_fg = assign_fg.sum(-1, keepdim=True)
+                means_fg = assign_fg / mass_fg.clamp_min(1e-6)
+                centers_fg = means_fg @ coords
+                if iteration == 0:
+                    queries_fg = F.normalize(means_fg @ keys_resid + 0.1 * prototypes_fg, dim=-1, eps=1e-6)
+
+            groups_fg = means_fg @ values_resid
+            groups = torch.cat([dc_slot, groups_fg], dim=1)
+            centers = torch.cat([coords.mean(dim=1, keepdim=True), centers_fg], dim=1)
+            # Column-sum = 1: half weight on slot 0 (global DC), half on detail residual slots.
+            assign_dc = torch.full((B, 1, N), 0.5, device=h1.device, dtype=assign_fg.dtype)
+            assignment = torch.cat([assign_dc, 0.5 * assign_fg], dim=1)
+            group_ids = 1 + assign_fg.argmax(dim=1)
+            usage_fg = mass_fg.squeeze(-1) / N
+            balance_loss = (usage_fg * F_slots - 1.0).square().mean()
+        return groups.to(h1.dtype), centers.to(h1.dtype), assignment, group_ids, balance_loss
 
     def forward(self, h1: torch.Tensor, coords1: torch.Tensor):
         if h1.ndim != 3 or h1.size(0) < 1 or h1.size(1) < 1 or not h1.is_floating_point():
             raise ValueError("grouper requires floating [B,N1,D1]")
         if coords1.shape != (h1.size(0), h1.size(1), 2) or coords1.device != h1.device or not coords1.is_floating_point():
             raise ValueError("normalized floating coords1 must match [B,N1,2] and device")
+        if self.dc_residual:
+            return self._forward_dc_residual(h1, coords1)
         with torch.autocast(device_type=h1.device.type, enabled=False):
             features = self.in_norm(h1).float()
             keys = F.normalize(F.linear(features, self.key_proj.weight.float()), dim=-1, eps=1e-6)
@@ -431,6 +489,7 @@ class VisionHiTEncoder(nn.Module):
                 cfg.grouping_spatial_scale,
                 cfg.grouping_spatial_decay,
                 cfg.grouping_bg_sink,
+                cfg.grouping_dc_residual,
             )
             if cfg.grouping_mode == "dynamic_merge"
             else None

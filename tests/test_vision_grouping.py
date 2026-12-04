@@ -218,3 +218,43 @@ def test_background_registers_decoder_and_masked_path(allow_skip):
     other,_,_=m.masked_reconstruct(changed,generator=torch.Generator().manual_seed(7))
     assert torch.equal(out,other) and pkt.tokens.shape==(2,8,48)
     out.square().mean().backward();assert x.grad[pixels].abs().sum()==0
+
+
+def test_dc_residual_slot0_contract_and_gradients():
+    """Slot 0 holds global DC mean; slots 1..K-1 hold residual detail clusters."""
+    for bad in (
+        {"grouping_dc_residual": 1},
+        {"grouping_dc_residual": True},
+        {"grouping_dc_residual": True, "grouping_mode": "dynamic_merge", "num_slots": 1},
+        {"grouping_dc_residual": True, "grouping_bg_sink": True, "grouping_mode": "dynamic_merge"},
+    ):
+        with pytest.raises(ValueError):
+            cfg(**bad)
+    with pytest.raises(ValueError):
+        DynamicHiTGrouper(4, 4, 2, bg_sink=True, dc_residual=True)
+
+    g = DynamicHiTGrouper(4, 4, 4, temperature=0.5, spatial_scale=2.0, spatial_decay=0.25, dc_residual=True)
+    h = torch.randn(2, 16, 4)
+    coords = torch.rand(2, 16, 2)
+    groups, centers, assign, ids, aux = g(h, coords)
+    assert groups.shape == (2, 4, 4) and centers.shape == (2, 4, 2) and assign.shape == (2, 4, 16)
+    # Slot 0 is exact global mean in value space and coordinate centroid.
+    values = g.value_proj(g.in_norm(h))
+    torch.testing.assert_close(groups[:, 0], values.mean(dim=1), atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(centers[:, 0], coords.mean(dim=1), atol=1e-5, rtol=1e-5)
+    # Assignment columns sum to 1 (0.5 DC + 0.5 residual detail), ids cover 1..K-1.
+    torch.testing.assert_close(assign.sum(dim=1), torch.ones(2, 16), atol=1e-5, rtol=1e-5)
+    assert int(ids.min().item()) >= 1 and int(ids.max().item()) <= 3
+    assert torch.isfinite(aux) and aux.item() >= 0.0
+
+    # End-to-end AE + registers + decoder + gradients (zero dead parameters).
+    m = ae(grouping_dc_residual=True, n_registers=4)
+    x = torch.rand(2, 3, 32, 32, requires_grad=True)
+    pkt, cache = m.encoder.encode_with_cache(x)
+    assert pkt.tokens.shape == (2, 8, 48) and cache.lv1_assign.shape == (2, 8, 64)
+    with torch.no_grad():
+        assert torch.equal(m.encoder(x).tokens, pkt.tokens)
+    rec = m.decoder(pkt.tokens, cache, allow_skip=False)
+    (rec.square().mean() + 0.1 * cache.aux_loss).backward()
+    for name, param in m.encoder.grouper.named_parameters():
+        assert param.grad is not None and torch.isfinite(param.grad).all() and param.grad.abs().sum() > 0, name
