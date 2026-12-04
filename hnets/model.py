@@ -1265,6 +1265,12 @@ class CentralHybridLM(nn.Module):
     def clear_cuda_graphs(self):
         for runner in tuple(getattr(self, '_cuda_graph_runners', ())): runner.clear()
 
+    def __getstate__(self):
+        state = self.__dict__.copy()
+        for key in ('_cuda_graph_runners', '_cuda_graph_capture_lock', '_cuda_graph_capture_stream'):
+            state.pop(key, None)
+        return state
+
     def _apply(self, fn, recurse=True):
         self.clear_cuda_graphs()
         result = super()._apply(fn, recurse=recurse)
@@ -2223,6 +2229,7 @@ class HierarchicalHNetLM(nn.Module):
                         state = next_state if next_state is not None else (0, 0x80, 0xbf)
                     states.append(state if controls or state[0] <= max_new_tokens else (0, 0x80, 0xbf))
             needs_hidden = edit_layer is not None and edit_layer.needs_hidden
+            edit_gate_state = edit_layer.begin_generation(ids.size(0)) if edit_layer is not None else None
             cached = None
             if use_cache and max_new_tokens > 0:
                 cached = (self.prefill(ids, last_token_only=True, return_hidden=True, use_cuda_graph=use_cuda_graph, graph_runner=graph_runner) if needs_hidden
@@ -2233,7 +2240,7 @@ class HierarchicalHNetLM(nn.Module):
                 logits = current['logits'][:, -1]
                 if edit_layer is not None:
                     hidden_last = current['hidden'][:, -1] if needs_hidden else None
-                    logits = edit_layer.apply_logits(logits, ids, hidden=hidden_last)
+                    logits = edit_layer.apply_logits(logits, ids, hidden=hidden_last, gate_state=edit_gate_state)
                 nxt = _sample_generation(logits, temperature, min_p, states, max_new_tokens - i, controls)
                 ids = torch.cat([ids, nxt], dim=1)
                 if states is not None:

@@ -174,3 +174,20 @@ def test_extract_modes_and_control_stop_compatibility():
             # Boost 100 beats head's softcapped EOT~30 only for one byte.
             assert y[0,-2:].tolist()==[88,262] and m.training
     finally:handle.remove()
+
+
+def test_gated_continuation_blocks_korean_lead_byte_hijack():
+    layer=KnowledgeEditLayer(model_dim=2)
+    layer.add_edit('boss',trigger_bytes='이름: '.encode(),target_bytes='라단'.encode(),
+                   alpha=20.,key_vector=torch.tensor([1.,0.]),min_cosine=.9)
+    gate_state=layer.begin_generation(2)
+    cue=list('이름: '.encode())
+    ids0=torch.tensor([cue,cue]); logits=torch.zeros(2,258)
+    out0=layer.apply_logits(logits,ids0,hidden=torch.tensor([[1.,0.],[0.,1.]]),gate_state=gate_state)
+    # Row 0 passes j=0 gate ('라' lead byte 0xeb); Row 1 is rejected.
+    assert out0[0,0xeb]==20. and not out0[1].count_nonzero()
+    # Both rows now emit 0xeb (Row 0 from '라', Row 1 naturally from '미'=0xeb 0xaf 0xb8).
+    ids1=torch.tensor([cue+[0xeb],cue+[0xeb]])
+    out1=layer.apply_logits(logits,ids1,hidden=torch.tensor([[0.,1.],[0.,1.]]),gate_state=gate_state)
+    # Row 0 continues '라' (0x9d); Row 1 must NOT be hijacked at j=1.
+    assert out1[0,0x9d]==20. and not out1[1].count_nonzero()

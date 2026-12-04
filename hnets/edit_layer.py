@@ -138,12 +138,20 @@ class KnowledgeEditLayer:
                     memory_bytes=self.memory_bytes(), model_dim=self.model_dim,
                     max_records=self.max_records, max_bytes=self.max_bytes, needs_hidden=self.needs_hidden)
 
+    def begin_generation(self, batch_size: int) -> list[set[tuple[str, int]]]:
+        if type(batch_size) is not int or batch_size < 1:
+            raise ValueError('positive integer batch_size required')
+        return [set() for _ in range(batch_size)]
+
     def apply_logits(self, logits: torch.Tensor, context_ids: torch.Tensor,
-                     hidden: Optional[torch.Tensor] = None) -> torch.Tensor:
+                     hidden: Optional[torch.Tensor] = None,
+                     *, gate_state: Optional[list[set[tuple[str, int]]]] = None) -> torch.Tensor:
         if logits.ndim != 2 or not logits.is_floating_point() or logits.size(1) < 256:
             raise ValueError('logits must be floating [B,V] with V>=256')
         if context_ids.ndim != 2 or context_ids.size(0) != logits.size(0) or context_ids.dtype not in (torch.int32, torch.int64):
             raise ValueError('context_ids must be integer [B,T] matching logits batch')
+        if gate_state is not None and (not isinstance(gate_state, list) or len(gate_state) != logits.size(0)):
+            raise ValueError('gate_state must be a batch-sized list from begin_generation')
         if self.needs_hidden:
             if hidden is None: raise ValueError('hidden required for keyed edits')
             if hidden.ndim == 3 and hidden.size(1) == 1: hidden = hidden[:, 0]
@@ -152,25 +160,36 @@ class KnowledgeEditLayer:
         result = logits
         # Transfer only the bounded suffix that any record can inspect.
         limit = max((len(r.trigger_bytes) + len(r.target_bytes) - 1 for r, _ in self._records.values()), default=0)
+        max_target = max((len(r.target_bytes) for r, _ in self._records.values()), default=0)
+        ctx_len = context_ids.size(1)
         tails = context_ids[:, -limit:].tolist() if limit else [[] for _ in range(logits.size(0))]
         for row, tail in enumerate(tails):
+            active_gates = None if gate_state is None else gate_state[row]
+            if active_gates:
+                active_gates.intersection_update({g for g in active_gates if ctx_len - g[1] < max_target})
             winner = None
             for record, revision in self._records.values():
                 trigger = list(record.trigger_bytes); target = list(record.target_bytes)
                 for j in range(min(len(target)-1, len(tail)-len(trigger)), -1, -1):
                     pattern = trigger + target[:j]
                     if tail[-len(pattern):] != pattern: continue
-                    if j == 0 and record._key_vector is not None:
-                        h = hidden[row].detach().to(device='cpu', dtype=torch.float32)
-                        norm = h.norm()
-                        if not bool(torch.isfinite(h).all()) or not bool(torch.isfinite(norm)) or norm <= 0: break
-                        cosine = torch.dot(h / norm, record._key_vector).clamp(-1, 1).item()
-                        if cosine < record.min_cosine: break
+                    if record._key_vector is not None:
+                        if j > 0:
+                            if active_gates is not None and (record.edit_id, ctx_len - j) not in active_gates:
+                                continue
+                        else:
+                            h = hidden[row].detach().to(device='cpu', dtype=torch.float32)
+                            norm = h.norm()
+                            if not bool(torch.isfinite(h).all()) or not bool(torch.isfinite(norm)) or norm <= 0: break
+                            cosine = torch.dot(h / norm, record._key_vector).clamp(-1, 1).item()
+                            if cosine < record.min_cosine: break
                     rank = (record.priority, len(pattern), revision)
                     if winner is None or rank > winner[0]: winner = (rank, record, j)
                     break
             if winner is not None:
                 _, record, j = winner
+                if active_gates is not None and j == 0 and record._key_vector is not None:
+                    active_gates.add((record.edit_id, ctx_len))
                 if result is logits: result = logits.clone()
                 result[row, record.target_bytes[j]] += record.alpha
                 if j == 0 and record.old_bytes is not None and record.old_bytes[0] != record.target_bytes[0]:

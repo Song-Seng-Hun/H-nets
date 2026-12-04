@@ -134,3 +134,16 @@ def test_variable_batch_padding_and_real_dialogue_backward():
     a['loss'].backward()
     assert m.embed.weight.grad is not None and torch.isfinite(m.embed.weight.grad).all()
     assert m.lm_head.weight.grad[262].abs().sum()>0
+
+
+def test_migrate_model_control_tokens_strips_cuda_graph_runtime_state():
+    m=model()
+    runner=m.create_cuda_graph_runner(max_graph_entries=4)
+    center=m.body.inner
+    assert hasattr(center,'_cuda_graph_runners') and hasattr(center,'_cuda_graph_capture_lock')
+    migrated=migrate_model_control_tokens(m)
+    assert migrated.cfg.vocab_size==263
+    mig_center=migrated.body.inner
+    for attr in ('_cuda_graph_runners','_cuda_graph_capture_lock','_cuda_graph_capture_stream'):
+        assert not hasattr(mig_center,attr)
+    assert runner in center._cuda_graph_runners
