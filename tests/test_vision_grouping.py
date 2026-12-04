@@ -1,0 +1,120 @@
+"""CPU contracts for opt-in direct Lv1 content grouping and symmetric decode."""
+from dataclasses import replace
+import inspect
+from pathlib import Path
+import subprocess
+import sys
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
+import pytest
+import torch
+from hnets.vision_hit import VisionHiTConfig,VisionHiTAutoEncoder,DynamicHiTGrouper,make_grid_coords
+from hnets import group_boundary_mask,vision_recon_loss
+
+
+def cfg(**kw):
+    base=VisionHiTConfig(img_size=32,patch_size=4,d_lv1=16,d_lv2=32,d_lv3=48,
+                        heads_lv1=2,heads_lv2=4,heads_lv3=6,window_size=2,num_slots=8,ffn_mult=2.,
+                        encoder_downsample='pixelunshuffle',decoder_upsample='pixelshuffle',
+                        decoder_shifted_window=True,decoder_pixel_refine=True)
+    return replace(base,**kw)
+
+
+def ae(mode='dynamic_merge',**kw):
+    torch.set_num_threads(2);torch.manual_seed(829)
+    return VisionHiTAutoEncoder(cfg(grouping_mode=mode,**kw)).eval()
+
+
+def test_fixed_defaults_and_config_validation():
+    assert VisionHiTConfig().grouping_mode=='fixed'
+    m=ae('fixed');assert m.encoder.grouper is None and m.decoder.lv3_to_lv1 is None
+    assert not any('grouper' in k or 'lv3_to_lv1' in k for k in m.state_dict())
+    with torch.no_grad():pkt,c=m.encoder.encode_with_cache(torch.rand(1,3,32,32))
+    assert c.lv1_assign is None and c.group_ids is None and c.aux_loss is None
+    assert pkt.attn_weights.shape==(1,8,16)
+    for kw in ({'grouping_mode':'bad'},{'grouping_temperature':0},{'grouping_temperature':float('nan')},{'grouping_temperature':True}):
+        with pytest.raises(ValueError):cfg(**kw)
+
+
+@pytest.mark.parametrize('allow_skip',[False,True])
+def test_dynamic_gradients_shapes_and_no_raw_skip_bypass(allow_skip):
+    m=ae();image=torch.rand(2,3,32,32)
+    pkt,c=m.encoder.encode_with_cache(image)
+    assert pkt.tokens.shape==(2,8,48) and pkt.attn_weights.shape==(2,8,64)
+    assert c.lv1_assign.shape==(2,8,64) and c.attn_weights.shape==(2,8,16)
+    assert c.group_ids.shape==(2,64) and c.group_ids.dtype==torch.long
+    assert c.group_ids.min()>=0 and c.group_ids.max()<8
+    torch.testing.assert_close(c.lv1_assign.sum(1),torch.ones(2,64),atol=1e-6,rtol=0)
+    torch.testing.assert_close(pkt.attn_weights.sum(-1),torch.ones(2,8),atol=1e-6,rtol=0)
+    coords=make_grid_coords(8,8,image.device,image.dtype).expand(2,-1,-1)
+    oracle=(c.lv1_assign/c.lv1_assign.sum(-1,keepdim=True).clamp_min(1e-6))@coords
+    torch.testing.assert_close(pkt.slot_coords,oracle,atol=1e-6,rtol=0)
+    assert c.aux_loss.ndim==0 and torch.isfinite(c.aux_loss) and c.aux_loss>=0 and c.aux_loss.requires_grad
+    rec=m.decoder(pkt.tokens,c,allow_skip=allow_skip)
+    loss,_=vision_recon_loss(rec,image);(loss+.01*c.aux_loss).backward()
+    for name,p in m.encoder.grouper.named_parameters():
+        assert p.grad is not None and torch.isfinite(p.grad).all() and p.grad.abs().sum()>0,name
+    for p in (m.decoder.lv3_to_lv1[1].weight,m.encoder.patch_embed.proj.weight,m.decoder.pixel_head.weight):
+        assert p.grad is not None and torch.isfinite(p.grad).all() and p.grad.abs().sum()>0
+    if not allow_skip:
+        poisoned=replace(c,h1=torch.full_like(c.h1,float('nan')),h2=torch.full_like(c.h2,float('nan')))
+        with torch.no_grad():original=m.decoder(pkt.tokens,c,allow_skip=False);other=m.decoder(pkt.tokens,poisoned,allow_skip=False)
+        assert torch.equal(original,other)
+    with pytest.raises(ValueError):m.decoder(pkt.tokens,replace(c,lv1_assign=None),allow_skip=allow_skip)
+
+
+def test_batch_independence_and_content_spatial_adaptation():
+    m=ae();x=torch.rand(2,3,32,32);other=x.clone();other[1]=torch.rand_like(other[1])
+    with torch.no_grad():
+        p,c=m.encoder.encode_with_cache(x);q,d=m.encoder.encode_with_cache(other)
+        a=m.decoder(p.tokens,c,allow_skip=False);b=m.decoder(q.tokens,d,allow_skip=False)
+    assert torch.equal(a[0],b[0]) and torch.equal(c.lv1_assign[0],d.lv1_assign[0])
+    with torch.no_grad():direct=m.encoder(x)
+    assert torch.equal(direct.tokens,p.tokens) and torch.equal(direct.attn_weights,p.attn_weights)
+    assert not torch.equal(c.lv1_assign[1],d.lv1_assign[1])
+    assert '.item(' not in inspect.getsource(DynamicHiTGrouper.forward)
+    # Under uniform content/prototypes, the spatial term forms coherent quadrants.
+    g=DynamicHiTGrouper(16,32,4).eval()
+    with torch.no_grad():g.slot_queries.zero_()
+    coords=make_grid_coords(8,8,torch.device('cpu'),torch.float32)
+    with torch.no_grad():_,_,_,ids,_=g(torch.ones(1,64,16),coords)
+    expected=torch.zeros(8,8,dtype=torch.long);expected[:4,4:]=1;expected[4:,:4]=2;expected[4:,4:]=3
+    assert torch.equal(ids.reshape(8,8),expected)
+
+
+def test_dynamic_masked_reconstruct_invariance_and_gradients(monkeypatch):
+    m=ae();images=torch.rand(2,3,32,32,requires_grad=True)
+    caches=[];inputs=[];native=m.encoder.encode_with_cache
+    def capture(images,**kw):
+        pkt,c=native(images,**kw);inputs.append(images.detach().clone());caches.append(c);return pkt,c
+    monkeypatch.setattr(m.encoder,'encode_with_cache',capture)
+    rec,pkt,mask=m.masked_reconstruct(images,generator=torch.Generator().manual_seed(7))
+    pixels=mask.view(2,8,8).repeat_interleave(4,1).repeat_interleave(4,2)[:,None].expand_as(images)
+    changed=images.detach().clone();changed[pixels]=999.
+    rec2,_,mask2=m.masked_reconstruct(changed,generator=torch.Generator().manual_seed(7))
+    assert torch.equal(mask,mask2) and torch.equal(inputs[0],inputs[1]) and torch.equal(rec,rec2)
+    loss,_=vision_recon_loss(rec,images.detach());(loss+.01*caches[0].aux_loss).backward()
+    assert images.grad[pixels].abs().sum()==0
+    for p in (m.encoder.grouper.key_proj.weight,m.decoder.lv3_to_lv1[1].weight,m.encoder.patch_embed.proj.weight,m.decoder.pixel_head.weight):
+        assert p.grad is not None and torch.isfinite(p.grad).all() and p.grad.abs().sum()>0
+
+
+def test_exact_four_neighbor_boundary_overlay_and_torch_free_import():
+    ids=torch.tensor([[[0,0,1,1],[0,0,1,1],[0,0,1,1]]]).reshape(1,12)
+    expected=torch.zeros(1,1,3,4,dtype=torch.bool);expected[:,:,:,1:3]=True
+    out=group_boundary_mask(ids,(3,4));assert torch.equal(out,expected)
+    assert out.dtype==torch.bool and not group_boundary_mask(torch.zeros(2,1,dtype=torch.long),(1,1)).any()
+    horizontal=group_boundary_mask(torch.tensor([[0,0,1,1]]),(2,2));assert horizontal.all()
+    with pytest.raises(ValueError):group_boundary_mask(ids,(2,4))
+    with pytest.raises(ValueError):group_boundary_mask(ids.float(),(3,4))
+    root=str(Path(__file__).resolve().parents[1])
+    subprocess.run([sys.executable,'-I','-B','-c',f"import sys;sys.path.insert(0,{root!r});import hnets;assert 'torch' not in sys.modules"],check=True)
+
+
+@pytest.mark.parametrize('temperature',[1e-300,1e300])
+def test_extreme_positive_temperature_stays_finite(temperature):
+    g=DynamicHiTGrouper(16,32,4,temperature)
+    h=torch.randn(1,16,16,requires_grad=True)
+    coords=make_grid_coords(4,4,torch.device('cpu'),torch.float32)
+    slots,centers,assign,_,aux=g(h,coords)
+    assert torch.isfinite(slots).all() and torch.isfinite(centers).all() and torch.isfinite(assign).all() and torch.isfinite(aux)
+    torch.testing.assert_close(assign.sum(1),torch.ones(1,16),atol=1e-6,rtol=0)

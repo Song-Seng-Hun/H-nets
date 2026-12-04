@@ -12,7 +12,7 @@ _EDIT_EXPORTS=('EditRecord','KnowledgeEditLayer','extract_hidden_key')
 _LEDGER_EXPORTS=('Provenance','MemoryRecord','SearchHit','DeletionReport','MemoryLedger','TaskRecord','TaskLedger')
 _DECODE_EXPORTS=('router_threshold_override','contrastive_logits','generate_contrastive','BpeSample','DEFAULT_BPE_WEAKNESS_SUITE','evaluate_bpe_robustness')
 _REPLAY_EXPORTS=('ReplayCaseResult','DetectorCheckResult','ReplaySuiteReport','run_default_golden_suite')
-_RECON_EXPORTS=('charbonnier_loss','edge_gradient_loss','fft_amplitude_loss','vision_recon_loss','compute_psnr','compute_ssim')
+_RECON_EXPORTS=('charbonnier_loss','edge_gradient_loss','fft_amplitude_loss','vision_recon_loss','compute_psnr','compute_ssim','group_boundary_mask')
 __all__=list(_MODEL_EXPORTS+_OPTIM_EXPORTS+_SESSION_EXPORTS+_CONTROL_EXPORTS+_EDIT_EXPORTS+_LEDGER_EXPORTS+_DECODE_EXPORTS+_REPLAY_EXPORTS+_RECON_EXPORTS)
 
 

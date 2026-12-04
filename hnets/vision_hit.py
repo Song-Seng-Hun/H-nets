@@ -57,12 +57,20 @@ class VisionHiTConfig:
     adapter_init_scale: float = 0.1
     with_decoder: bool = False
     skip_scale: float = 1.0
+    grouping_mode: str = "fixed"
+    grouping_temperature: float = 1.0
     encoder_downsample: str = "avgpool"
     decoder_upsample: str = "repeat"
     decoder_shifted_window: bool = False
     decoder_pixel_refine: bool = False
 
     def __post_init__(self) -> None:
+        if self.grouping_mode not in ("fixed", "dynamic_merge"):
+            raise ValueError("grouping_mode must be fixed or dynamic_merge")
+        if isinstance(self.grouping_temperature, bool) or not isinstance(self.grouping_temperature, (int, float)) or not math.isfinite(self.grouping_temperature) or self.grouping_temperature <= 0:
+            raise ValueError("grouping_temperature must be finite and positive")
+        if self.grouping_mode == "dynamic_merge" and (type(self.num_slots) is not int or self.num_slots < 1):
+            raise ValueError("dynamic grouping requires positive num_slots")
         if self.encoder_downsample not in ("avgpool", "pixelunshuffle"):
             raise ValueError("encoder_downsample must be avgpool or pixelunshuffle")
         if self.decoder_upsample not in ("repeat", "pixelshuffle"):
@@ -89,7 +97,7 @@ class VisionPacket:
     tokens: torch.Tensor       # [B, K, d_lv3]
     valid: torch.Tensor        # [B, K] bool
     slot_coords: torch.Tensor  # [B, K, 2] normalized (u, v) in [0, 1]
-    attn_weights: torch.Tensor # [B, K, N_lv2] resampler attention weights
+    attn_weights: torch.Tensor # [B,K,Nsource], row-normalized; Lv2 fixed / Lv1 dynamic
     frame_id: int = 0
     capture_time: float = 0.0
     available_at: float = 0.0
@@ -105,7 +113,10 @@ class VisionHierarchyCache:
     grid_lv2: Tuple[int, int]
     h1: torch.Tensor
     h2: torch.Tensor
-    attn_weights: torch.Tensor  # [B, K, N_lv2]
+    attn_weights: torch.Tensor  # [B, K, N_lv2], coarse unpool weights
+    lv1_assign: Optional[torch.Tensor] = None  # [B,K,N1], columns sum to one
+    group_ids: Optional[torch.Tensor] = None   # [B,N1], hard visualization only
+    aux_loss: Optional[torch.Tensor] = None    # differentiable soft load balance
 
 
 def make_2d_sincos_pos_embed(grid_h: int, grid_w: int, dim: int, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
@@ -297,6 +308,64 @@ class FixedQueryResampler(nn.Module):
         return out, slot_coords, attn_mean
 
 
+class DynamicHiTGrouper(nn.Module):
+    """Two tensor-only spatial/content clustering updates over Lv1 patches.
+
+    Assignment columns sum to one over K; group means/centroids normalize by
+    each group's soft mass. Spatial bias favors locality, not hard connectivity.
+    """
+
+    def __init__(self, in_dim: int, out_dim: int, num_slots: int, temperature: float = 1.0):
+        super().__init__()
+        if type(num_slots) is not int or num_slots < 1 or isinstance(temperature, bool) or not isinstance(temperature, (int, float)) or not math.isfinite(temperature) or temperature <= 0:
+            raise ValueError("positive num_slots and finite positive temperature required")
+        self.num_slots = num_slots
+        self.temperature = float(temperature)
+        key_dim = min(64, in_dim)
+        self.in_norm = RMSNorm(in_dim)
+        self.key_proj = nn.Linear(in_dim, key_dim, bias=False)
+        self.value_proj = nn.Linear(in_dim, out_dim, bias=False)
+        self.slot_queries = nn.Parameter(torch.randn(num_slots, key_dim) * 0.02)
+        self.log_content_scale = nn.Parameter(torch.tensor(4.0))
+        self.log_spatial_scale = nn.Parameter(torch.tensor(16.0))
+        rows = math.isqrt(num_slots)
+        while num_slots % rows: rows -= 1
+        cols = num_slots // rows
+        self.register_buffer("anchors", make_grid_coords(rows, cols, torch.device('cpu'), torch.float32)[0])
+
+    def forward(self, h1: torch.Tensor, coords1: torch.Tensor):
+        if h1.ndim != 3 or h1.size(0) < 1 or h1.size(1) < 1 or not h1.is_floating_point():
+            raise ValueError("grouper requires floating [B,N1,D1]")
+        if coords1.shape != (h1.size(0), h1.size(1), 2) or coords1.device != h1.device or not coords1.is_floating_point():
+            raise ValueError("normalized floating coords1 must match [B,N1,2] and device")
+        with torch.autocast(device_type=h1.device.type, enabled=False):
+            features = self.in_norm(h1).float()
+            keys = F.normalize(F.linear(features, self.key_proj.weight.float()), dim=-1, eps=1e-6)
+            values = F.linear(features, self.value_proj.weight.float())
+            coords = coords1.float()
+            centers = self.anchors.float()[None].expand(h1.size(0), -1, -1)
+            spatial_scale = F.softplus(self.log_spatial_scale.float()).clamp(.25, 64.)
+            content_scale = F.softplus(self.log_content_scale.float()).clamp(.1, 32.)
+            distance = (centers[:, :, None] - coords[:, None]).square().sum(-1)
+            seeds = torch.softmax(-spatial_scale * distance, dim=-1) @ keys
+            prototypes = F.normalize(self.slot_queries.float(), dim=-1, eps=1e-6)[None]
+            queries = F.normalize(seeds + .1 * prototypes, dim=-1, eps=1e-6)
+            temperature = min(max(self.temperature, torch.finfo(torch.float32).tiny), torch.finfo(torch.float32).max)
+            for iteration in range(2):
+                distance = (centers[:, :, None] - coords[:, None]).square().sum(-1)
+                scores = content_scale * (queries @ keys.transpose(1, 2)) - spatial_scale * distance
+                assignment = torch.softmax((scores - scores.amax(dim=1, keepdim=True)) / temperature, dim=1)
+                mass = assignment.sum(-1, keepdim=True)
+                means = assignment / mass.clamp_min(1e-6)
+                centers = means @ coords
+                if iteration == 0:
+                    queries = F.normalize(means @ keys + .1 * prototypes, dim=-1, eps=1e-6)
+            groups = means @ values
+            usage = mass.squeeze(-1) / h1.size(1)
+            balance_loss = (usage * self.num_slots - 1.).square().mean()
+        return groups.to(h1.dtype), centers.to(h1.dtype), assignment, assignment.argmax(dim=1), balance_loss
+
+
 class VisionHiTEncoder(nn.Module):
     """HiT v0.1 fixed-budget encoder: 256x256 RGB -> VisionPacket(K=32, d=1024)."""
 
@@ -308,7 +377,10 @@ class VisionHiTEncoder(nn.Module):
         down_in_dim = cfg.d_lv1 * (4 if cfg.encoder_downsample == "pixelunshuffle" else 1)
         self.lv1_to_lv2 = nn.Sequential(RMSNorm(down_in_dim), nn.Linear(down_in_dim, cfg.d_lv2, bias=False))
         self.lv2_stage = WindowVisionStage(cfg.d_lv2, cfg.heads_lv2, cfg.window_size, cfg.ffn_mult, cfg.gate_mode)
-        self.resampler = FixedQueryResampler(cfg.d_lv2, cfg.d_lv3, cfg.num_slots, cfg.heads_lv3)
+        self.resampler = (FixedQueryResampler(cfg.d_lv2, cfg.d_lv3, cfg.num_slots, cfg.heads_lv3)
+                          if cfg.grouping_mode == "fixed" else None)
+        self.grouper = (DynamicHiTGrouper(cfg.d_lv1, cfg.d_lv3, cfg.num_slots, cfg.grouping_temperature)
+                        if cfg.grouping_mode == "dynamic_merge" else None)
         self.lv3_block = BidirectionalAttnBlock(cfg.d_lv3, cfg.heads_lv3, cfg.ffn_mult, cfg.gate_mode)
         self.lv3_registers = (
             nn.Parameter(torch.randn(1, cfg.n_registers, cfg.d_lv3) * 0.02)
@@ -328,6 +400,17 @@ class VisionHiTEncoder(nn.Module):
             h2 = self.lv1_to_lv2(h1_2d.reshape(B, H2 * W2, self.cfg.d_lv1))
         return h2, H2, W2
 
+    def _group_lv1(self, h1: torch.Tensor, Hp: int, Wp: int):
+        coords = make_grid_coords(Hp, Wp, h1.device, h1.dtype).expand(h1.size(0), -1, -1)
+        slots, slot_coords, assignment, group_ids, aux = self.grouper(h1, coords)
+        # Preserve coarse decoder's [K,N2] row-normalized unpool contract using
+        # pooled memberships only, never raw Lv1 features through this map.
+        coarse = assignment.view(h1.size(0), self.cfg.num_slots, Hp // 2, 2, Wp // 2, 2).mean(dim=(3, 5))
+        coarse = coarse.reshape(h1.size(0), self.cfg.num_slots, -1)
+        coarse = coarse / coarse.sum(-1, keepdim=True).clamp_min(1e-6)
+        weights = assignment / assignment.sum(-1, keepdim=True).clamp_min(1e-6)
+        return slots, slot_coords, weights, assignment, group_ids, aux, coarse
+
     def forward(
         self,
         images: torch.Tensor,
@@ -344,13 +427,15 @@ class VisionHiTEncoder(nn.Module):
         pos1 = make_2d_sincos_pos_embed(Hp, Wp, self.cfg.d_lv1, tokens.device, tokens.dtype)
         h1 = self.lv1_stage(tokens + pos1, (Hp, Wp))
 
-        # 2x2 spatial downsampling: [B, Hp*Wp, d1] -> [B, (Hp/2)*(Wp/2), d2]
-        h2, H2, W2 = self._downsample_lv1(h1, Hp, Wp)
-        pos2 = make_2d_sincos_pos_embed(H2, W2, self.cfg.d_lv2, h2.device, h2.dtype)
-        h2 = self.lv2_stage(h2 + pos2, (H2, W2))
-
-        coords2 = make_grid_coords(H2, W2, h2.device, h2.dtype).expand(B, -1, -1)
-        slots, slot_coords, attn_weights = self.resampler(h2, coords2)
+        if self.grouper is None:
+            # Fixed route retains its exact original downsampling/attention math.
+            h2, H2, W2 = self._downsample_lv1(h1, Hp, Wp)
+            pos2 = make_2d_sincos_pos_embed(H2, W2, self.cfg.d_lv2, h2.device, h2.dtype)
+            h2 = self.lv2_stage(h2 + pos2, (H2, W2))
+            coords2 = make_grid_coords(H2, W2, h2.device, h2.dtype).expand(B, -1, -1)
+            slots, slot_coords, attn_weights = self.resampler(h2, coords2)
+        else:
+            slots, slot_coords, attn_weights, _, _, _, _ = self._group_lv1(h1, Hp, Wp)
 
         if self.lv3_registers is not None:
             regs = self.lv3_registers.expand(B, -1, -1).to(slots.dtype)
@@ -397,8 +482,13 @@ class VisionHiTEncoder(nn.Module):
         pos2 = make_2d_sincos_pos_embed(H2, W2, self.cfg.d_lv2, h2.device, h2.dtype)
         h2 = self.lv2_stage(h2 + pos2, (H2, W2))
 
-        coords2 = make_grid_coords(H2, W2, h2.device, h2.dtype).expand(B, -1, -1)
-        slots, slot_coords, attn_weights = self.resampler(h2, coords2)
+        assignment = group_ids = aux_loss = None
+        if self.grouper is None:
+            coords2 = make_grid_coords(H2, W2, h2.device, h2.dtype).expand(B, -1, -1)
+            slots, slot_coords, attn_weights = self.resampler(h2, coords2)
+            coarse_weights = attn_weights
+        else:
+            slots, slot_coords, attn_weights, assignment, group_ids, aux_loss, coarse_weights = self._group_lv1(h1, Hp, Wp)
 
         if self.lv3_registers is not None:
             regs = self.lv3_registers.expand(B, -1, -1).to(slots.dtype)
@@ -423,7 +513,10 @@ class VisionHiTEncoder(nn.Module):
             grid_lv2=(H2, W2),
             h1=h1,
             h2=h2,
-            attn_weights=attn_weights,
+            attn_weights=coarse_weights,
+            lv1_assign=assignment,
+            group_ids=group_ids,
+            aux_loss=aux_loss,
         )
         return pkt, cache
 
@@ -455,6 +548,8 @@ class VisionHiTDecoder(nn.Module):
                                              nn.Conv2d(32, cfg.in_chans, 3, padding=1))
             nn.init.zeros_(self.pixel_refine[-1].weight)
             nn.init.zeros_(self.pixel_refine[-1].bias)
+        self.lv3_to_lv1 = (nn.Sequential(RMSNorm(cfg.d_lv3), nn.Linear(cfg.d_lv3, cfg.d_lv1, bias=False))
+                           if cfg.grouping_mode == "dynamic_merge" else None)
 
     def forward(
         self,
@@ -474,6 +569,9 @@ class VisionHiTDecoder(nn.Module):
         B = lv3_tokens.size(0)
         H2, W2 = cache.grid_lv2
         H1, W1 = cache.grid_lv1
+
+        if (cache.lv1_assign is None) != (self.lv3_to_lv1 is None):
+            raise ValueError("decoder grouping mode and cache assignment do not match")
 
         # 1. Soft unpool K=32 -> 8x8=64 using normalized transpose of resampler attention
         a_t = cache.attn_weights.transpose(1, 2)  # [B, N_lv2, K]
@@ -498,6 +596,15 @@ class VisionHiTDecoder(nn.Module):
         else:
             u1 = self.lv2_to_lv1(h2).view(B, H2, W2, self.cfg.d_lv1)
             u1 = u1.repeat_interleave(2, dim=1).repeat_interleave(2, dim=2).reshape(B, H1 * W1, self.cfg.d_lv1)
+        if cache.lv1_assign is not None:
+            if cache.lv1_assign.shape != (B, lv3_tokens.size(1), H1 * W1):
+                raise ValueError("Lv1 assignment must match batch, slots and grid")
+            direct = cache.lv1_assign.transpose(1, 2)
+            direct = direct / direct.sum(-1, keepdim=True).clamp_min(1e-6)
+            # Project K slots before spatial expansion, avoiding an N1*D3
+            # intermediate and repeating the D3->D1 projection N1 times.
+            projected = self.lv3_to_lv1(lv3_tokens)
+            u1 = u1 + torch.matmul(direct.to(projected.dtype), projected)
         if allow_skip and self.cfg.skip_scale > 0.0:
             skip1 = self.lv1_skip(cache.h1)
             if skip_mask_lv1 is not None:

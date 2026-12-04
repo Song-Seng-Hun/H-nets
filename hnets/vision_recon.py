@@ -94,3 +94,19 @@ def compute_ssim(pred, target, *, data_range=1., window_size=7):
         result = (((2*mu_p*mu_t+c1)*(2*cov+c2))/((mu_p.square()+mu_t.square()+c1)*(var_p+var_t+c2))).mean().clamp(-1,1).item()
     if not math.isfinite(result): raise ValueError('nonfinite SSIM; check image values/range')
     return result
+
+
+def group_boundary_mask(group_ids, grid_hw):
+    """Both sides of non-cyclic 4-neighbor group boundaries, [B,1,H,W]."""
+    if not isinstance(grid_hw, (tuple, list)) or len(grid_hw) != 2 or any(type(v) is not int or v < 1 for v in grid_hw):
+        raise ValueError('grid_hw requires two positive integers')
+    h,w = grid_hw
+    if group_ids.ndim != 2 or group_ids.size(0) < 1 or group_ids.size(1) != h*w or group_ids.dtype not in (torch.uint8,torch.int8,torch.int16,torch.int32,torch.int64):
+        raise ValueError('group_ids must be integer [B,H*W]')
+    grid = group_ids.reshape(group_ids.size(0),h,w)
+    mask = torch.zeros_like(grid,dtype=torch.bool)
+    dx = grid[:,:,1:] != grid[:,:,:-1]
+    dy = grid[:,1:,:] != grid[:,:-1,:]
+    mask[:,:,1:] |= dx; mask[:,:,:-1] |= dx
+    mask[:,1:,:] |= dy; mask[:,:-1,:] |= dy
+    return mask[:,None]

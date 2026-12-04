@@ -118,3 +118,97 @@ masked-input/skip invariance and metric sanity. GPU latency/VRAM, mixed-precisio
 GPU stability, seam reduction, detail recovery and trained reconstruction quality
 remain unverified. Added shifted stages/refine parameters and FFT work have costs
 to measure in the real A/B, not assume free.
+
+
+## Optional direct Lv1 dynamic grouping
+
+```python
+from dataclasses import replace
+from hnets.vision_hit import VisionHiTConfig, VisionHiTAutoEncoder
+from hnets import group_boundary_mask, vision_recon_loss
+
+config = VisionHiTConfig(img_size=128, with_decoder=True,
+    encoder_downsample='pixelunshuffle', decoder_upsample='pixelshuffle',
+    decoder_shifted_window=True, decoder_pixel_refine=True,
+    grouping_mode='dynamic_merge', grouping_temperature=1.)
+ae = VisionHiTAutoEncoder(config)
+packet, cache = ae.encoder.encode_with_cache(images)
+rec = ae.decoder(packet.tokens, cache, allow_skip=False)
+recon, components = vision_recon_loss(rec, images)
+loss = recon + .01 * cache.aux_loss  # optional, not silently added by AE methods
+patch_edges = group_boundary_mask(cache.group_ids, cache.grid_lv1)
+image_edges = patch_edges.repeat_interleave(config.patch_size, -2).repeat_interleave(config.patch_size, -1)
+```
+
+grouping_mode='fixed' remains the default. It adds no new state_dict keys or
+grouper/projection parameters and uses the exact 2169c0e fixed route, including
+the optional encoder_downsample='pixelunshuffle' path. Dynamic mode is a separate
+candidate; actual GPU reconstruction/throughput/VRAM quality is unverified.
+
+DynamicHiTGrouper operates on all Lv1 patches and normalized coordinates directly.
+Spatially anchored, data-dependent content seeds combine with learned slot
+prototypes. Two differentiable updates mix normalized content cosine affinity
+and positive spatial-distance bias; the assignment softmax is over K slots.
+Forward uses tensor operations without item()/CPU copies or data-dependent
+Python branching. FP32 islands include projections/affinities/aggregation;
+temperature must be finite and positive, and effective temperature is limited
+to representable normal FP32 range. Centering scores before division avoids
+positive-infinity softmax at very low temperatures. Very low temperatures may
+still produce hard/unused groups or weak gradients; this is not a training
+stability guarantee.
+
+Assignment `[B,K,N1]` columns sum to one. Per-group soft mass normalizes group
+feature averages and their weighted coordinate centroids. group_ids `[B,N1]`
+are argmax visualization labels only. The differentiable balance loss is
+`mean((K * soft_mass/N1 - 1)^2)`, so it penalizes uneven soft load. It does not
+guarantee hard-ID utilization, connected regions, semantic segmentation or no
+confetti under every learned parameter setting. Spatial bias encourages local
+coherence; it is not a connectivity constraint.
+
+Cache metadata:
+
+- lv1_assign: column-normalized direct membership, or None in fixed mode.
+- group_ids: hard labels in `[0,K)`, or None in fixed mode.
+- aux_loss: scalar soft-load balance with gradients, or None in fixed mode.
+- attn_weights: row-normalized derived `[B,K,N2]` memberships for the existing
+  coarse decoder path. Dynamic VisionPacket.attn_weights instead describes
+  row-normalized `[B,K,N1]` direct source memberships. Fixed packet/cache
+  weights retain their original `[B,K,N2]` meaning.
+
+The decoder retains its coarse slot path and adds direct Lv1 unpool: dedicated
+RMSNorm+Linear projects K compressed slots from d3 to d1 first, then normalized
+`lv1_assign.transpose(1,2)` expands them to N1 positions. This avoids an expanded
+N1*d3 feature and repeated d3->d1 projection; it is not a claim of measured speed.
+The result is added before Lv1 regular/shifted attention and pixel heads.
+No raw h1/h2 skip is read when allow_skip=False; slots **and the input-dependent
+group map** still carry information. Fixed/dynamic decoder and cache modes must
+match; dynamic caches without lv1_assign are rejected rather than silently
+falling back to a coarse-only decoder.
+
+For dynamic packet-only encoder.forward, unused Lv2 feature computation is
+skipped. encode_with_cache still computes h2 for its optional existing Lv2 skip
+contract; with allow_skip=False those coarse encoder parameters do not contribute
+to slots/loss and optimizers must handle None gradients. This has a runtime cost
+in the current cached reconstruction route; no speed improvement is promised.
+Dynamic mode replaces the fixed resampler with the direct grouper, so full
+fixed-mode encoder/decoder states are not wholesale strict-load compatible with
+dynamic mode. Existing fixed states remain compatible. For a controlled warm
+start, explicitly account for every shared/new/mismatched key; do not silently
+drop incompatible weights.
+
+masked_reconstruct uses the same new group path on zeroed pixels and blocks both
+skip paths as before. Its return signature stays `(rec, packet, patch_mask)`;
+ordinary reconstruct still returns `(rec, packet)`. Neither silently adds balance
+loss. Use the explicit encode_with_cache/decoder recipe to access aux_loss. Any
+custom cache copy must retain lv1_assign/group_ids/aux_loss when applicable.
+
+group_boundary_mask returns bool `[B,1,Hpatch,Wpatch]`, marking **both** patches
+adjacent to any differing up/down/left/right neighbor. Image outer borders are
+not marked automatically and there is no cyclic wrap. Argmax overlays summarize
+soft mixtures, not exact segmentation evidence. No image files are written.
+
+Keep K, data/split, reconstruction objective and evaluation budget explicit in
+the next A/B. Equal earlier K32/K64 scores alone do not establish the cause of a
+quality ceiling. Dynamic grouping changes source resolution, parameters and map
+side-information size (N1 vs N2), so fixed K is not identical bitrate or compute.
+No causal diagnosis or trained quality gain is established by these CPU tests.
