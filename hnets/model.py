@@ -703,7 +703,7 @@ class DeterministicScriptPrior(nn.Module):
 
     def forward(self, observed_ids: torch.Tensor) -> torch.Tensor:
         B, L = observed_ids.shape
-        scr = self.script_lut[observed_ids]
+        scr = self.script_lut[observed_ids.clamp(max=257)]
         is_start = (scr != 9) & (observed_ids != self.mask_id)
         valid = observed_ids != self.mask_id
 
@@ -751,8 +751,8 @@ class EngramRouterPrior(nn.Module):
         h2 = (x1 * 263 + x0) % self.num_buckets
         h3 = ((x2 * 263 + x1) * 263 + x0) % self.num_buckets
 
-        valid2 = (x0 != self.mask_id) & (x1 != self.mask_id)
-        valid3 = valid2 & (x2 != self.mask_id)
+        valid2 = (x0 != self.mask_id) & (x1 != self.mask_id) & (x0 < 258) & (x1 < 258)
+        valid3 = valid2 & (x2 != self.mask_id) & (x2 < 258)
 
         s2 = self.table_2g(h2).squeeze(-1).float() * valid2.float()
         s3 = self.table_3g(h3).squeeze(-1).float() * valid3.float()
@@ -1580,7 +1580,7 @@ def _utf8_advance(state: Tuple[int, int, int], token: int):
     return None
 
 
-def _sample_generation(logits, temperature, min_p, states, remaining):
+def _sample_generation(logits, temperature, min_p, states, remaining, allow_control_ids=()):
     scores = logits.float()
     if states is not None:
         # The tiny DFA is CPU metadata; only one mask transfer per generation step.
@@ -1590,6 +1590,7 @@ def _sample_generation(logits, temperature, min_p, states, remaining):
                 allowed[row, lo:hi + 1] = True
             else:
                 allowed[row, :0x80] = True
+                if allow_control_ids: allowed[row, list(allow_control_ids)] = True
                 if remaining >= 2:
                     allowed[row, 0xc2:0xe0] = True
                 if remaining >= 3:
@@ -1901,7 +1902,7 @@ def _stream_stage(m: HNetStage, x, state, observed_id, byte_pos, cum_ratio, repl
     if ids is not None:
         observed = ids[0].tolist()
         tail = (tail + tuple(observed))[-4:]
-        scripts = router.script_prior.script_lut[ids][0].tolist() if router.script_prior is not None else [None] * L
+        scripts = router.script_prior.script_lut[ids.clamp(max=257)][0].tolist() if router.script_prior is not None else [None] * L
         for token, cur_scr in zip(observed, scripts):
             if 0xc2 <= token < 0xe0: need = 1
             elif 0xe0 <= token < 0xf0: need = 2
@@ -1974,12 +1975,16 @@ class HierarchicalHNetLM(nn.Module):
         last_token_only: bool = False,
         cache: Optional[StreamingState] = None,
         use_cache: bool = False,
+        attention_mask: Optional[torch.Tensor] = None,
         valid_mask: Optional[torch.Tensor] = None,
         reset_mask: Optional[torch.Tensor] = None,
         boundary_replay: Optional[Dict[int, torch.Tensor]] = None,
         return_trace: bool = False,
     ) -> Dict[str, torch.Tensor]:
         if use_cache or cache is not None:
+            if attention_mask is not None:
+                if valid_mask is not None: raise ValueError('choose attention_mask or valid_mask, not both')
+                raise ValueError('attention_mask is cache-free only; use bool valid_mask for streaming')
             if target_ids is not None and compute_aux:
                 raise ValueError('cached targets require compute_aux=False; use cache-free forward for auxiliary losses')
             return self.prefill(input_ids, cache, valid_mask=valid_mask, reset_mask=reset_mask,
@@ -1990,20 +1995,36 @@ class HierarchicalHNetLM(nn.Module):
             raise ValueError("last_token_only requires target_ids=None")
         B, L = input_ids.shape
         valid = torch.ones((B, L), device=input_ids.device, dtype=torch.bool)
-        h = self.embed(input_ids)
+        if attention_mask is not None:
+            if attention_mask.ndim != 2 or attention_mask.shape != input_ids.shape:
+                raise ValueError('attention_mask must have input_ids shape')
+            if not bool(((attention_mask == 0) | (attention_mask == 1)).all()):
+                raise ValueError('attention_mask must contain only 0 or 1')
+            valid = attention_mask.to(device=input_ids.device, dtype=torch.bool)
+            if not bool(valid.any(dim=1).all()): raise ValueError('attention_mask has an empty row')
+        # Remove common trailing padding before kernels so adding padding cannot
+        # change GEMM/scan tiling or auxiliary RNG consumption on valid tokens.
+        active_len = L if attention_mask is None else int(valid.any(dim=0).nonzero()[-1].item()) + 1
+        h = self.embed(input_ids[:, :active_len])
         body_kwargs = {"compute_aux": compute_aux} if isinstance(self.body, HNetStage) else {}
-        h_out, metrics = self.body(h, valid=valid, observed_ids=input_ids, **body_kwargs)
+        h_out, metrics = self.body(h, valid=valid[:, :active_len], observed_ids=input_ids[:, :active_len], **body_kwargs)
         if last_token_only:
-            h_out = h_out[:, -1:]
+            h_out = h_out[:, -1:] if active_len == L else torch.zeros_like(h_out[:, -1:])
         logits = self.lm_head(h_out)
         if self.cfg.lm_softcap > 0.0:
             logits = softcap(logits, self.cfg.lm_softcap)
+
+        if active_len < L and not last_token_only:
+            logits = F.pad(logits, (0, 0, 0, L - active_len))
 
         out: Dict[str, torch.Tensor] = {"logits": logits}
         out.update(metrics)
 
         if target_ids is not None:
-            lm_loss = F.cross_entropy(logits.reshape(-1, self.cfg.vocab_size), target_ids.reshape(-1))
+            if target_ids.shape != input_ids.shape: raise ValueError('target_ids must have input_ids shape')
+            targets = target_ids.masked_fill(~valid, -100)
+            lm_loss = (F.cross_entropy(logits.reshape(-1, self.cfg.vocab_size), targets.reshape(-1), ignore_index=-100)
+                       if bool((targets != -100).any()) else logits.sum() * 0)
             if not compute_aux:
                 out.update(loss=lm_loss, lm_loss=lm_loss)
                 return out
@@ -2148,6 +2169,8 @@ class HierarchicalHNetLM(nn.Module):
         self, prompt_ids: torch.Tensor, max_new_tokens: int = 32,
         temperature: float = 0.8, *, use_cache: bool = False,
         utf8_safe: bool = True, min_p: float = 0.0,
+        allow_control_ids: Optional[Sequence[int]] = None,
+        stop_token_ids: Optional[Sequence[int]] = None,
         use_cuda_graph: bool = False, graph_runner=None,
     ) -> torch.Tensor:
         """Generate bytes; UTF-8 safety and min-p apply only to sampling.
@@ -2156,7 +2179,9 @@ class HierarchicalHNetLM(nn.Module):
         prompt transitions reset the DFA (a valid new lead is reprocessed).
         An incomplete tail exceeding the budget also resets it. Prompt IDs are
         preserved; an already invalid/truncated prompt is not repaired. BOS and
-        MASK reset prompt parsing and are never emitted in utf8_safe mode.
+        MASK reset prompt parsing. Special IDs are blocked by default. Explicit
+        controls are boundary-only; stop_token_ids supports batch size 1 and
+        includes the emitted stop in the returned IDs.
         """
         if prompt_ids.ndim != 2 or not prompt_ids.size(0) or not prompt_ids.size(1):
             raise ValueError('generation needs a nonempty batch of prompts')
@@ -2166,6 +2191,16 @@ class HierarchicalHNetLM(nn.Module):
             raise ValueError('temperature must be finite and min_p must be in [0, 1]')
         if use_cuda_graph and (self.training or not use_cache):
             raise RuntimeError('CUDA graph generation requires eval and use_cache=True')
+        controls = tuple(allow_control_ids or ())
+        stops = tuple(stop_token_ids or ())
+        if any(type(t) is not int or not 258 <= t < self.cfg.vocab_size for t in controls):
+            raise ValueError('allow_control_ids must be installed control IDs >=258')
+        if controls and not utf8_safe: raise ValueError('allowed controls require utf8_safe=True')
+        if any(type(t) is not int or not 0 <= t < self.cfg.vocab_size for t in stops):
+            raise ValueError('stop_token_ids must be installed IDs')
+        if stops and prompt_ids.size(0) != 1: raise ValueError('stop_token_ids requires batch size 1')
+        if utf8_safe and any(t >= 256 and t not in controls for t in stops):
+            raise ValueError('special stop tokens must also be explicitly allowed controls')
         was_training = self.training
         try:
             self.eval()
@@ -2180,14 +2215,16 @@ class HierarchicalHNetLM(nn.Module):
                         if next_state is None:
                             next_state = _utf8_advance((0, 0x80, 0xbf), token)
                         state = next_state if next_state is not None else (0, 0x80, 0xbf)
-                    states.append(state if state[0] <= max_new_tokens else (0, 0x80, 0xbf))
+                    states.append(state if controls or state[0] <= max_new_tokens else (0, 0x80, 0xbf))
             cached = self.prefill(ids, last_token_only=True, use_cuda_graph=use_cuda_graph, graph_runner=graph_runner) if use_cache and max_new_tokens > 0 else None
             for i in range(max_new_tokens):
                 logits = (cached if use_cache else self(ids, compute_aux=False, last_token_only=True))['logits'][:, -1]
-                nxt = _sample_generation(logits, temperature, min_p, states, max_new_tokens - i)
+                nxt = _sample_generation(logits, temperature, min_p, states, max_new_tokens - i, controls)
                 ids = torch.cat([ids, nxt], dim=1)
                 if states is not None:
-                    states = [_utf8_advance(state, token) for state, token in zip(states, nxt.flatten().tolist())]
+                    states = [(0, 0x80, 0xbf) if token in controls else _utf8_advance(state, token)
+                              for state, token in zip(states, nxt.flatten().tolist())]
+                if stops and int(nxt.item()) in stops: break
                 if use_cache and i + 1 < max_new_tokens:
                     cached = self.step(nxt, cached['cache'], last_token_only=True, use_cuda_graph=use_cuda_graph, graph_runner=graph_runner)
             return ids

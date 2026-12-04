@@ -30,6 +30,9 @@ samples_with_chunks.md
 *.pem
 *secret*
 *token*
+# Versioned control vocabulary source/docs (contain no credentials)
+!hnets/control_tokens.py
+!docs/sft_control_tokens.md
 _netrc
 .netrc
 
