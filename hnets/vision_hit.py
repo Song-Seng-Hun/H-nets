@@ -59,23 +59,30 @@ class VisionHiTConfig:
     skip_scale: float = 1.0
     grouping_mode: str = "fixed"
     grouping_temperature: float = 1.0
+    grouping_spatial_scale: float = 16.0
+    grouping_spatial_decay: float = 1.0
     encoder_downsample: str = "avgpool"
     decoder_upsample: str = "repeat"
     decoder_shifted_window: bool = False
     decoder_pixel_refine: bool = False
+    decoder_group_rel_pos: bool = False
 
     def __post_init__(self) -> None:
         if self.grouping_mode not in ("fixed", "dynamic_merge"):
             raise ValueError("grouping_mode must be fixed or dynamic_merge")
         if isinstance(self.grouping_temperature, bool) or not isinstance(self.grouping_temperature, (int, float)) or not math.isfinite(self.grouping_temperature) or self.grouping_temperature <= 0:
             raise ValueError("grouping_temperature must be finite and positive")
+        if isinstance(self.grouping_spatial_scale, bool) or not isinstance(self.grouping_spatial_scale, (int, float)) or not math.isfinite(self.grouping_spatial_scale) or self.grouping_spatial_scale < 0:
+            raise ValueError("grouping_spatial_scale must be finite and non-negative")
+        if isinstance(self.grouping_spatial_decay, bool) or not isinstance(self.grouping_spatial_decay, (int, float)) or not math.isfinite(self.grouping_spatial_decay) or not (0.0 <= self.grouping_spatial_decay <= 1.0):
+            raise ValueError("grouping_spatial_decay must be finite in [0, 1]")
         if self.grouping_mode == "dynamic_merge" and (type(self.num_slots) is not int or self.num_slots < 1):
             raise ValueError("dynamic grouping requires positive num_slots")
         if self.encoder_downsample not in ("avgpool", "pixelunshuffle"):
             raise ValueError("encoder_downsample must be avgpool or pixelunshuffle")
         if self.decoder_upsample not in ("repeat", "pixelshuffle"):
             raise ValueError("decoder_upsample must be repeat or pixelshuffle")
-        if type(self.decoder_shifted_window) is not bool or type(self.decoder_pixel_refine) is not bool:
+        if type(self.decoder_shifted_window) is not bool or type(self.decoder_pixel_refine) is not bool or type(self.decoder_group_rel_pos) is not bool:
             raise ValueError("decoder feature flags must be bool")
         if self.img_size % self.patch_size != 0:
             raise ValueError("img_size must be divisible by patch_size")
@@ -315,19 +322,33 @@ class DynamicHiTGrouper(nn.Module):
     each group's soft mass. Spatial bias favors locality, not hard connectivity.
     """
 
-    def __init__(self, in_dim: int, out_dim: int, num_slots: int, temperature: float = 1.0):
+    def __init__(
+        self,
+        in_dim: int,
+        out_dim: int,
+        num_slots: int,
+        temperature: float = 1.0,
+        spatial_scale: float = 16.0,
+        spatial_decay: float = 1.0,
+    ):
         super().__init__()
         if type(num_slots) is not int or num_slots < 1 or isinstance(temperature, bool) or not isinstance(temperature, (int, float)) or not math.isfinite(temperature) or temperature <= 0:
             raise ValueError("positive num_slots and finite positive temperature required")
+        if isinstance(spatial_scale, bool) or not isinstance(spatial_scale, (int, float)) or not math.isfinite(spatial_scale) or spatial_scale < 0:
+            raise ValueError("non-negative finite spatial_scale required")
+        if isinstance(spatial_decay, bool) or not isinstance(spatial_decay, (int, float)) or not math.isfinite(spatial_decay) or not (0.0 <= spatial_decay <= 1.0):
+            raise ValueError("spatial_decay must be finite in [0, 1]")
         self.num_slots = num_slots
         self.temperature = float(temperature)
+        self.spatial_decay = float(spatial_decay)
         key_dim = min(64, in_dim)
         self.in_norm = RMSNorm(in_dim)
         self.key_proj = nn.Linear(in_dim, key_dim, bias=False)
         self.value_proj = nn.Linear(in_dim, out_dim, bias=False)
         self.slot_queries = nn.Parameter(torch.randn(num_slots, key_dim) * 0.02)
         self.log_content_scale = nn.Parameter(torch.tensor(4.0))
-        self.log_spatial_scale = nn.Parameter(torch.tensor(16.0))
+        sp_init = math.log(math.expm1(max(float(spatial_scale), 1e-4))) if spatial_scale < 20.0 else float(spatial_scale)
+        self.log_spatial_scale = nn.Parameter(torch.tensor(sp_init))
         rows = math.isqrt(num_slots)
         while num_slots % rows: rows -= 1
         cols = num_slots // rows
@@ -344,7 +365,7 @@ class DynamicHiTGrouper(nn.Module):
             values = F.linear(features, self.value_proj.weight.float())
             coords = coords1.float()
             centers = self.anchors.float()[None].expand(h1.size(0), -1, -1)
-            spatial_scale = F.softplus(self.log_spatial_scale.float()).clamp(.25, 64.)
+            spatial_scale = F.softplus(self.log_spatial_scale.float()).clamp(0.0, 64.)
             content_scale = F.softplus(self.log_content_scale.float()).clamp(.1, 32.)
             distance = (centers[:, :, None] - coords[:, None]).square().sum(-1)
             seeds = torch.softmax(-spatial_scale * distance, dim=-1) @ keys
@@ -352,8 +373,9 @@ class DynamicHiTGrouper(nn.Module):
             queries = F.normalize(seeds + .1 * prototypes, dim=-1, eps=1e-6)
             temperature = min(max(self.temperature, torch.finfo(torch.float32).tiny), torch.finfo(torch.float32).max)
             for iteration in range(2):
+                step_spatial = spatial_scale * (self.spatial_decay ** iteration)
                 distance = (centers[:, :, None] - coords[:, None]).square().sum(-1)
-                scores = content_scale * (queries @ keys.transpose(1, 2)) - spatial_scale * distance
+                scores = content_scale * (queries @ keys.transpose(1, 2)) - step_spatial * distance
                 assignment = torch.softmax((scores - scores.amax(dim=1, keepdim=True)) / temperature, dim=1)
                 mass = assignment.sum(-1, keepdim=True)
                 means = assignment / mass.clamp_min(1e-6)
@@ -379,8 +401,18 @@ class VisionHiTEncoder(nn.Module):
         self.lv2_stage = WindowVisionStage(cfg.d_lv2, cfg.heads_lv2, cfg.window_size, cfg.ffn_mult, cfg.gate_mode)
         self.resampler = (FixedQueryResampler(cfg.d_lv2, cfg.d_lv3, cfg.num_slots, cfg.heads_lv3)
                           if cfg.grouping_mode == "fixed" else None)
-        self.grouper = (DynamicHiTGrouper(cfg.d_lv1, cfg.d_lv3, cfg.num_slots, cfg.grouping_temperature)
-                        if cfg.grouping_mode == "dynamic_merge" else None)
+        self.grouper = (
+            DynamicHiTGrouper(
+                cfg.d_lv1,
+                cfg.d_lv3,
+                cfg.num_slots,
+                cfg.grouping_temperature,
+                cfg.grouping_spatial_scale,
+                cfg.grouping_spatial_decay,
+            )
+            if cfg.grouping_mode == "dynamic_merge"
+            else None
+        )
         self.lv3_block = BidirectionalAttnBlock(cfg.d_lv3, cfg.heads_lv3, cfg.ffn_mult, cfg.gate_mode)
         self.lv3_registers = (
             nn.Parameter(torch.randn(1, cfg.n_registers, cfg.d_lv3) * 0.02)
@@ -550,6 +582,11 @@ class VisionHiTDecoder(nn.Module):
             nn.init.zeros_(self.pixel_refine[-1].bias)
         self.lv3_to_lv1 = (nn.Sequential(RMSNorm(cfg.d_lv3), nn.Linear(cfg.d_lv3, cfg.d_lv1, bias=False))
                            if cfg.grouping_mode == "dynamic_merge" else None)
+        self.group_rel_pos = None
+        if cfg.grouping_mode == "dynamic_merge" and cfg.decoder_group_rel_pos:
+            self.group_rel_pos = nn.Sequential(nn.Linear(2, cfg.d_lv1), nn.SiLU(), nn.Linear(cfg.d_lv1, cfg.d_lv1))
+            nn.init.zeros_(self.group_rel_pos[-1].weight)
+            nn.init.zeros_(self.group_rel_pos[-1].bias)
 
     def forward(
         self,
@@ -558,7 +595,8 @@ class VisionHiTDecoder(nn.Module):
         *,
         allow_skip: bool = True,
         skip_mask_lv1: Optional[torch.Tensor] = None,
-    ) -> torch.Tensor:
+        return_features: bool = False,
+    ) -> Any:
         """Decode [B, K, d_lv3] back to [B, C, H, W] pixel / velocity map.
 
         Use `allow_skip=False` for bottleneck-only checks. When `skip_mask_lv1`
@@ -605,6 +643,12 @@ class VisionHiTDecoder(nn.Module):
             # intermediate and repeating the D3->D1 projection N1 times.
             projected = self.lv3_to_lv1(lv3_tokens)
             u1 = u1 + torch.matmul(direct.to(projected.dtype), projected)
+            if self.group_rel_pos is not None:
+                coords1 = make_grid_coords(H1, W1, u1.device, torch.float32)
+                assign_f = cache.lv1_assign.float()
+                centroids = torch.matmul(assign_f / assign_f.sum(-1, keepdim=True).clamp_min(1e-6), coords1)
+                rel_xy = coords1 - torch.matmul(direct.float(), centroids)
+                u1 = u1 + self.group_rel_pos(rel_xy.to(u1.dtype))
         if allow_skip and self.cfg.skip_scale > 0.0:
             skip1 = self.lv1_skip(cache.h1)
             if skip_mask_lv1 is not None:
@@ -620,7 +664,7 @@ class VisionHiTDecoder(nn.Module):
         patches = self.pixel_head(self.out_norm(h1))  # [B, H1*W1, C*p*p]
         img = patches.view(B, H1, W1, C, p, p).permute(0, 3, 1, 4, 2, 5).reshape(B, C, H1 * p, W1 * p)
         if self.pixel_refine is not None: img = img + self.pixel_refine(img)
-        return img
+        return (img, h1) if return_features else img
 
 
 class VisionHiTAutoEncoder(nn.Module):

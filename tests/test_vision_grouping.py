@@ -118,3 +118,52 @@ def test_extreme_positive_temperature_stays_finite(temperature):
     slots,centers,assign,_,aux=g(h,coords)
     assert torch.isfinite(slots).all() and torch.isfinite(centers).all() and torch.isfinite(assign).all() and torch.isfinite(aux)
     torch.testing.assert_close(assign.sum(1),torch.ones(1,16),atol=1e-6,rtol=0)
+
+
+def test_group_rel_pos_and_detached_skip_distill():
+    from dataclasses import replace
+    cfg = VisionHiTConfig(img_size=32, patch_size=4, window_size=2, d_lv1=16, d_lv2=32, d_lv3=48,
+                          heads_lv1=2, heads_lv2=4, heads_lv3=4, num_slots=4, with_decoder=True,
+                          grouping_mode='dynamic_merge', decoder_group_rel_pos=True)
+    m = VisionHiTAutoEncoder(cfg)
+    assert m.decoder.group_rel_pos is not None
+    x = torch.randn(2, 3, 32, 32)
+    pkt, cache = m.encoder.encode_with_cache(x)
+    rec_s, feat_s = m.decoder(pkt.tokens, cache, allow_skip=False, return_features=True)
+    assert rec_s.shape == x.shape and feat_s.shape == (2, 64, 16)
+    cache_det = replace(cache, h1=cache.h1.detach(), h2=cache.h2.detach(),
+                        attn_weights=cache.attn_weights.detach(), lv1_assign=cache.lv1_assign.detach())
+    rec_t, feat_t = m.decoder(pkt.tokens.detach(), cache_det, allow_skip=True, return_features=True)
+    # Teacher loss with detached cache must not backprop into encoder
+    rec_t.square().mean().backward()
+    assert m.encoder.patch_embed.proj.weight.grad is None
+    assert m.decoder.lv1_skip.weight.grad is not None and m.decoder.lv1_skip.weight.grad.abs().sum() > 0
+    m.zero_grad()
+    # Student reconstruction + detached-teacher feature distillation trains encoder & group_rel_pos
+    loss = (rec_s - x).abs().mean() + (feat_s - feat_t.detach()).square().mean()
+    loss.backward()
+    assert m.encoder.patch_embed.proj.weight.grad is not None and m.encoder.patch_embed.proj.weight.grad.abs().sum() > 0
+    assert m.decoder.group_rel_pos[-1].weight.grad is not None and m.decoder.group_rel_pos[-1].weight.grad.abs().sum() > 0
+
+
+def test_low_spatial_penalty_and_decay_allows_long_range_content_grouping():
+    for bad in ({'grouping_spatial_scale': -1.0}, {'grouping_spatial_decay': 1.5}, {'grouping_spatial_decay': -0.1}):
+        with pytest.raises(ValueError):
+            cfg(**bad)
+    # Distant patch with content matching top-left cluster (0) jumps across the grid when spatial penalty is low & decayed,
+    # whereas high spatial penalty keeps it trapped in its local corner (3).
+    torch.manual_seed(0)
+    coords = make_grid_coords(4, 4, torch.device('cpu'), torch.float32)
+    h = torch.zeros(1, 16, 16)
+    h[:, :, 0] = 1.0
+    h[:, [0, 1, 4, 5], 0] = 0.0; h[:, [0, 1, 4, 5], 1] = 10.0  # top-left quadrant foreground
+    h[:, 15, 0] = 0.0; h[:, 15, 1] = 10.0  # single distant pixel in bottom-right with same foreground content
+    g_low = DynamicHiTGrouper(16, 32, 4, temperature=0.5, spatial_scale=0.5, spatial_decay=0.1).eval()
+    g_high = DynamicHiTGrouper(16, 32, 4, temperature=0.5, spatial_scale=16.0, spatial_decay=1.0).eval()
+    with torch.no_grad():
+        g_low.slot_queries.zero_()
+        g_high.load_state_dict({k: v for k, v in g_low.state_dict().items() if k != 'log_spatial_scale'}, strict=False)
+        _, _, _, ids_low, _ = g_low(h, coords)
+        _, _, _, ids_high, _ = g_high(h, coords)
+    assert int(ids_low[0, 15]) == int(ids_low[0, 0])
+    assert int(ids_high[0, 15]) != int(ids_high[0, 0])
