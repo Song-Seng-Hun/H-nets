@@ -1980,6 +1980,7 @@ class HierarchicalHNetLM(nn.Module):
         reset_mask: Optional[torch.Tensor] = None,
         boundary_replay: Optional[Dict[int, torch.Tensor]] = None,
         return_trace: bool = False,
+        return_hidden: bool = False,
     ) -> Dict[str, torch.Tensor]:
         if use_cache or cache is not None:
             if attention_mask is not None:
@@ -1988,7 +1989,7 @@ class HierarchicalHNetLM(nn.Module):
             if target_ids is not None and compute_aux:
                 raise ValueError('cached targets require compute_aux=False; use cache-free forward for auxiliary losses')
             return self.prefill(input_ids, cache, valid_mask=valid_mask, reset_mask=reset_mask,
-                boundary_replay=boundary_replay, return_trace=return_trace, target_ids=target_ids, last_token_only=last_token_only)
+                boundary_replay=boundary_replay, return_trace=return_trace, target_ids=target_ids, last_token_only=last_token_only, return_hidden=return_hidden)
         if valid_mask is not None or reset_mask is not None or boundary_replay is not None or return_trace:
             raise ValueError('streaming controls require use_cache=True or a cache')
         if last_token_only and target_ids is not None:
@@ -2018,6 +2019,8 @@ class HierarchicalHNetLM(nn.Module):
             logits = F.pad(logits, (0, 0, 0, L - active_len))
 
         out: Dict[str, torch.Tensor] = {"logits": logits}
+        if return_hidden:
+            out['hidden'] = F.pad(h_out, (0, 0, 0, L - active_len)) if active_len < L and not last_token_only else h_out
         out.update(metrics)
 
         if target_ids is not None:
@@ -2061,7 +2064,7 @@ class HierarchicalHNetLM(nn.Module):
         *, valid_mask: Optional[torch.Tensor] = None, reset_mask: Optional[torch.Tensor] = None,
         boundary_replay: Optional[Dict[int, torch.Tensor]] = None, return_trace: bool = False,
         target_ids: Optional[torch.Tensor] = None, last_token_only: bool = False,
-        bulk: bool = False,
+        bulk: bool = False, return_hidden: bool = False,
         central_hook=None, use_cuda_graph: bool = False, graph_runner=None,
     ) -> Dict[str, torch.Tensor]:
         """Consume new bytes only; caches contain full KV history, not a bounded memory.
@@ -2130,6 +2133,7 @@ class HierarchicalHNetLM(nn.Module):
         if self.cfg.lm_softcap > 0:
             logits = softcap(logits, self.cfg.lm_softcap)
         result = {'logits': logits, 'cache': StreamingState(tuple(rows))}
+        if return_hidden: result['hidden'] = h[:, -1:] if last_token_only else h
         if trace is not None:
             if bulk:
                 trace.sort(key=lambda event: (event['row'], event['byte_pos'], event['level']))
@@ -2144,25 +2148,26 @@ class HierarchicalHNetLM(nn.Module):
         *, valid_mask: Optional[torch.Tensor] = None, reset_mask: Optional[torch.Tensor] = None,
         boundary_replay: Optional[Dict[int, torch.Tensor]] = None, return_trace: bool = False,
         target_ids: Optional[torch.Tensor] = None, last_token_only: bool = False,
+        return_hidden: bool = False,
         use_cuda_graph: bool = False, graph_runner=None,
     ) -> Dict[str, torch.Tensor]:
         """Serial event reference; step and bulk prefill share the same kernels."""
         return self._forward_stream(input_ids, cache, valid_mask=valid_mask, reset_mask=reset_mask,
                                     boundary_replay=boundary_replay, return_trace=return_trace,
-                                    target_ids=target_ids, last_token_only=last_token_only, use_cuda_graph=use_cuda_graph, graph_runner=graph_runner)
+                                    target_ids=target_ids, last_token_only=last_token_only, return_hidden=return_hidden, use_cuda_graph=use_cuda_graph, graph_runner=graph_runner)
 
-    def prefill(self, input_ids: torch.Tensor, cache: Optional[StreamingState] = None, **kwargs):
+    def prefill(self, input_ids: torch.Tensor, cache: Optional[StreamingState] = None, *, return_hidden: bool = False, **kwargs):
         """Consume a fresh or continuation segment in bulk, compacting valid rows.
 
         Native GDN/attention/lattice math runs on whole segments; no past prefix
         is replayed. A row with zero selected inner events leaves that cache intact.
         """
-        return self._forward_stream(input_ids, cache, bulk=True, **kwargs)
+        return self._forward_stream(input_ids, cache, bulk=True, return_hidden=return_hidden, **kwargs)
 
-    def step(self, input_ids: torch.Tensor, cache: StreamingState, **kwargs):
+    def step(self, input_ids: torch.Tensor, cache: StreamingState, *, return_hidden: bool = False, **kwargs):
         if input_ids.ndim != 2 or input_ids.size(1) != 1:
             raise ValueError('step expects exactly one new byte per row')
-        return self.forward_stream(input_ids, cache, **kwargs)
+        return self.forward_stream(input_ids, cache, return_hidden=return_hidden, **kwargs)
 
     @torch.inference_mode()
     def generate(
@@ -2171,6 +2176,7 @@ class HierarchicalHNetLM(nn.Module):
         utf8_safe: bool = True, min_p: float = 0.0,
         allow_control_ids: Optional[Sequence[int]] = None,
         stop_token_ids: Optional[Sequence[int]] = None,
+        edit_layer=None,
         use_cuda_graph: bool = False, graph_runner=None,
     ) -> torch.Tensor:
         """Generate bytes; UTF-8 safety and min-p apply only to sampling.
@@ -2216,9 +2222,18 @@ class HierarchicalHNetLM(nn.Module):
                             next_state = _utf8_advance((0, 0x80, 0xbf), token)
                         state = next_state if next_state is not None else (0, 0x80, 0xbf)
                     states.append(state if controls or state[0] <= max_new_tokens else (0, 0x80, 0xbf))
-            cached = self.prefill(ids, last_token_only=True, use_cuda_graph=use_cuda_graph, graph_runner=graph_runner) if use_cache and max_new_tokens > 0 else None
+            needs_hidden = edit_layer is not None and edit_layer.needs_hidden
+            cached = None
+            if use_cache and max_new_tokens > 0:
+                cached = (self.prefill(ids, last_token_only=True, return_hidden=True, use_cuda_graph=use_cuda_graph, graph_runner=graph_runner) if needs_hidden
+                          else self.prefill(ids, last_token_only=True, use_cuda_graph=use_cuda_graph, graph_runner=graph_runner))
             for i in range(max_new_tokens):
-                logits = (cached if use_cache else self(ids, compute_aux=False, last_token_only=True))['logits'][:, -1]
+                current = cached if use_cache else (self(ids, compute_aux=False, last_token_only=True, return_hidden=True) if needs_hidden
+                                                  else self(ids, compute_aux=False, last_token_only=True))
+                logits = current['logits'][:, -1]
+                if edit_layer is not None:
+                    hidden_last = current['hidden'][:, -1] if needs_hidden else None
+                    logits = edit_layer.apply_logits(logits, ids, hidden=hidden_last)
                 nxt = _sample_generation(logits, temperature, min_p, states, max_new_tokens - i, controls)
                 ids = torch.cat([ids, nxt], dim=1)
                 if states is not None:
@@ -2226,7 +2241,8 @@ class HierarchicalHNetLM(nn.Module):
                               for state, token in zip(states, nxt.flatten().tolist())]
                 if stops and int(nxt.item()) in stops: break
                 if use_cache and i + 1 < max_new_tokens:
-                    cached = self.step(nxt, cached['cache'], last_token_only=True, use_cuda_graph=use_cuda_graph, graph_runner=graph_runner)
+                    cached = (self.step(nxt, cached['cache'], last_token_only=True, return_hidden=True, use_cuda_graph=use_cuda_graph, graph_runner=graph_runner) if needs_hidden
+                              else self.step(nxt, cached['cache'], last_token_only=True, use_cuda_graph=use_cuda_graph, graph_runner=graph_runner))
             return ids
         finally:
             self.train(was_training)
