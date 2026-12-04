@@ -57,8 +57,15 @@ class VisionHiTConfig:
     adapter_init_scale: float = 0.1
     with_decoder: bool = False
     skip_scale: float = 1.0
+    decoder_upsample: str = "repeat"
+    decoder_shifted_window: bool = False
+    decoder_pixel_refine: bool = False
 
     def __post_init__(self) -> None:
+        if self.decoder_upsample not in ("repeat", "pixelshuffle"):
+            raise ValueError("decoder_upsample must be repeat or pixelshuffle")
+        if type(self.decoder_shifted_window) is not bool or type(self.decoder_pixel_refine) is not bool:
+            raise ValueError("decoder feature flags must be bool")
         if self.img_size % self.patch_size != 0:
             raise ValueError("img_size must be divisible by patch_size")
         grid = self.img_size // self.patch_size
@@ -171,7 +178,8 @@ class BidirectionalAttnBlock(nn.Module):
         self.norm2 = RMSNorm(dim)
         self.ffn = SwiGLU(dim, hidden_mult=ffn_mult)
 
-    def forward(self, x: torch.Tensor, valid: Optional[torch.Tensor] = None) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, valid: Optional[torch.Tensor] = None,
+                *, attn_mask: Optional[torch.Tensor] = None) -> torch.Tensor:
         B, N, D = x.shape
         h = self.norm1(x)
         q, k, v = self.qkv(h).chunk(3, dim=-1)
@@ -179,13 +187,13 @@ class BidirectionalAttnBlock(nn.Module):
         k = k.view(B, N, self.n_heads, self.head_dim).transpose(1, 2)
         v = v.view(B, N, self.n_heads, self.head_dim).transpose(1, 2)
 
-        attn_mask = None
         if valid is not None and not bool(valid.all()):
             # SDPA bool mask: True = allowed to attend. Prevent all-False rows from producing NaN.
             key_ok = valid[:, None, None, :]  # [B, 1, 1, N]
             query_ok = valid[:, None, :, None]
             eye = torch.eye(N, device=x.device, dtype=torch.bool).view(1, 1, N, N)
-            attn_mask = torch.where(query_ok, key_ok, eye)
+            valid_attn_mask = torch.where(query_ok, key_ok, eye)
+            attn_mask = valid_attn_mask if attn_mask is None else attn_mask & valid_attn_mask
 
         y = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask, is_causal=False)
         y = y.transpose(1, 2).contiguous().view(B, N, D)
@@ -199,11 +207,15 @@ class BidirectionalAttnBlock(nn.Module):
 
 
 class WindowVisionStage(nn.Module):
-    """2D non-overlapping local window self-attention stage (O(N * W^2))."""
+    """Local window attention, optionally shifted with non-wrapping Swin masks."""
 
-    def __init__(self, dim: int, n_heads: int, window_size: int = 4, ffn_mult: float = 2.667, gate_mode: str = "elem"):
+    def __init__(self, dim: int, n_heads: int, window_size: int = 4, ffn_mult: float = 2.667,
+                 gate_mode: str = "elem", shift_size: int = 0):
         super().__init__()
+        if type(window_size) is not int or window_size < 1 or type(shift_size) is not int or not 0 <= shift_size < window_size:
+            raise ValueError("require positive window_size and 0 <= shift_size < window_size")
         self.window_size = window_size
+        self.shift_size = shift_size
         self.block = BidirectionalAttnBlock(dim, n_heads, ffn_mult=ffn_mult, gate_mode=gate_mode)
 
     def forward(self, x: torch.Tensor, grid_hw: Tuple[int, int]) -> torch.Tensor:
@@ -212,9 +224,25 @@ class WindowVisionStage(nn.Module):
         ws = self.window_size
         if H * W != N or H % ws != 0 or W % ws != 0:
             raise ValueError(f"Grid ({H}, {W}) incompatible with N={N} and window_size={ws}")
+        shift = self.shift_size if H >= ws and W >= ws else 0
+        mask = None
+        if shift:
+            x = torch.roll(x.reshape(B, H, W, D), (-shift, -shift), dims=(1, 2)).reshape(B, N, D)
+            # Region labels live in shifted-window coordinates. Distinct wrapped
+            # edge strips cannot attend, while interior old seams can mix.
+            labels = torch.zeros((1, H, W, 1), device=x.device, dtype=torch.long)
+            label = 0
+            for hs in (slice(0, -ws), slice(-ws, -shift), slice(-shift, None)):
+                for xs in (slice(0, -ws), slice(-ws, -shift), slice(-shift, None)):
+                    labels[:, hs, xs] = label; label += 1
+            regions = labels.view(1, H // ws, ws, W // ws, ws, 1).permute(0, 1, 3, 2, 4, 5).reshape(-1, ws * ws)
+            allowed = regions[:, :, None] == regions[:, None, :]
+            mask = allowed[None, :, None].expand(B, -1, -1, -1, -1).reshape(-1, 1, ws * ws, ws * ws)
         x_win = x.view(B, H // ws, ws, W // ws, ws, D).permute(0, 1, 3, 2, 4, 5).reshape(-1, ws * ws, D)
-        y_win = self.block(x_win)
-        return y_win.view(B, H // ws, W // ws, ws, ws, D).permute(0, 1, 3, 2, 4, 5).reshape(B, N, D)
+        y_win = self.block(x_win, attn_mask=mask) if shift else self.block(x_win)
+        y = y_win.view(B, H // ws, W // ws, ws, ws, D).permute(0, 1, 3, 2, 4, 5).reshape(B, N, D)
+        if shift: y = torch.roll(y.reshape(B, H, W, D), (shift, shift), dims=(1, 2)).reshape(B, N, D)
+        return y
 
 
 class FixedQueryResampler(nn.Module):
@@ -399,12 +427,23 @@ class VisionHiTDecoder(nn.Module):
         self.lv2_skip = nn.Linear(cfg.d_lv2, cfg.d_lv2, bias=False)
         self.lv2_stage = WindowVisionStage(cfg.d_lv2, cfg.heads_lv2, cfg.window_size, cfg.ffn_mult, cfg.gate_mode)
 
-        self.lv2_to_lv1 = nn.Sequential(RMSNorm(cfg.d_lv2), nn.Linear(cfg.d_lv2, cfg.d_lv1, bias=False))
+        child_dim = cfg.d_lv1 * (4 if cfg.decoder_upsample == "pixelshuffle" else 1)
+        self.lv2_to_lv1 = nn.Sequential(RMSNorm(cfg.d_lv2), nn.Linear(cfg.d_lv2, child_dim, bias=False))
         self.lv1_skip = nn.Linear(cfg.d_lv1, cfg.d_lv1, bias=False)
         self.lv1_stage = WindowVisionStage(cfg.d_lv1, cfg.heads_lv1, cfg.window_size, cfg.ffn_mult, cfg.gate_mode)
 
         self.out_norm = RMSNorm(cfg.d_lv1)
         self.pixel_head = nn.Linear(cfg.d_lv1, cfg.in_chans * cfg.patch_size * cfg.patch_size, bias=True)
+        self.lv2_shifted_stage = (WindowVisionStage(cfg.d_lv2, cfg.heads_lv2, cfg.window_size,
+            cfg.ffn_mult, cfg.gate_mode, shift_size=cfg.window_size // 2) if cfg.decoder_shifted_window and cfg.window_size // 2 > 0 else None)
+        self.lv1_shifted_stage = (WindowVisionStage(cfg.d_lv1, cfg.heads_lv1, cfg.window_size,
+            cfg.ffn_mult, cfg.gate_mode, shift_size=cfg.window_size // 2) if cfg.decoder_shifted_window and cfg.window_size // 2 > 0 else None)
+        self.pixel_refine = None
+        if cfg.decoder_pixel_refine:
+            self.pixel_refine = nn.Sequential(nn.Conv2d(cfg.in_chans, 32, 3, padding=1), nn.SiLU(),
+                                             nn.Conv2d(32, cfg.in_chans, 3, padding=1))
+            nn.init.zeros_(self.pixel_refine[-1].weight)
+            nn.init.zeros_(self.pixel_refine[-1].bias)
 
     def forward(
         self,
@@ -439,10 +478,15 @@ class VisionHiTDecoder(nn.Module):
             h2 = h2 + self.cfg.skip_scale * skip2
         pos2 = make_2d_sincos_pos_embed(H2, W2, self.cfg.d_lv2, h2.device, h2.dtype)
         h2 = self.lv2_stage(h2 + pos2, (H2, W2))
+        if self.lv2_shifted_stage is not None: h2 = self.lv2_shifted_stage(h2, (H2, W2))
 
-        # 2. Upsample 8x8 -> 16x16 (2x2 spatial repeat)
-        u1 = self.lv2_to_lv1(h2).view(B, H2, W2, self.cfg.d_lv1)
-        u1 = u1.repeat_interleave(2, dim=1).repeat_interleave(2, dim=2).reshape(B, H1 * W1, self.cfg.d_lv1)
+        # 2. Learned distinct child slots or the unchanged v0.1 repeat path.
+        if self.cfg.decoder_upsample == "pixelshuffle":
+            children = self.lv2_to_lv1(h2).view(B, H2, W2, 4 * self.cfg.d_lv1).permute(0, 3, 1, 2)
+            u1 = F.pixel_shuffle(children, 2).permute(0, 2, 3, 1).reshape(B, H1 * W1, self.cfg.d_lv1)
+        else:
+            u1 = self.lv2_to_lv1(h2).view(B, H2, W2, self.cfg.d_lv1)
+            u1 = u1.repeat_interleave(2, dim=1).repeat_interleave(2, dim=2).reshape(B, H1 * W1, self.cfg.d_lv1)
         if allow_skip and self.cfg.skip_scale > 0.0:
             skip1 = self.lv1_skip(cache.h1)
             if skip_mask_lv1 is not None:
@@ -450,12 +494,14 @@ class VisionHiTDecoder(nn.Module):
             u1 = u1 + self.cfg.skip_scale * skip1
         pos1 = make_2d_sincos_pos_embed(H1, W1, self.cfg.d_lv1, u1.device, u1.dtype)
         h1 = self.lv1_stage(u1 + pos1, (H1, W1))
+        if self.lv1_shifted_stage is not None: h1 = self.lv1_shifted_stage(h1, (H1, W1))
 
         # 3. Unpatchify to [B, C, H, W]
         p = self.cfg.patch_size
         C = self.cfg.in_chans
         patches = self.pixel_head(self.out_norm(h1))  # [B, H1*W1, C*p*p]
         img = patches.view(B, H1, W1, C, p, p).permute(0, 3, 1, 4, 2, 5).reshape(B, C, H1 * p, W1 * p)
+        if self.pixel_refine is not None: img = img + self.pixel_refine(img)
         return img
 
 
@@ -494,6 +540,32 @@ class VisionHiTAutoEncoder(nn.Module):
         z = center_fn(pkt) if center_fn is not None else pkt.tokens
         rec = self.decoder(z, cache, allow_skip=allow_skip, skip_mask_lv1=skip_mask_lv1)
         return rec, pkt
+
+    def masked_reconstruct(self, images: torch.Tensor, *, mask_ratio: float = 0.5,
+                           generator: Optional[torch.Generator] = None, center_fn=None):
+        """Mask floor(ratio*N) patches per row in both input and skip pathways.
+
+        A supplied generator is sampled on its own device, then indices move to
+        the image device; CPU seeded generators therefore work for CUDA images.
+        """
+        if not isinstance(mask_ratio, (int, float)) or not math.isfinite(mask_ratio) or not 0 <= mask_ratio < 1:
+            raise ValueError("mask_ratio must be finite in [0,1)")
+        if images.ndim != 4 or not images.is_floating_point() or images.size(0) < 1 or images.size(1) != self.cfg.in_chans or self.cfg.t_patch != 1:
+            raise ValueError("masked reconstruction needs floating [B,C,H,W] single-frame images")
+        B, _, H, W = images.shape; p = self.cfg.patch_size
+        if H < p or W < p or H % p or W % p: raise ValueError("image dimensions must be positive patch multiples")
+        gh, gw = H // p, W // p
+        count = int(gh * gw * mask_ratio)
+        sample_device = images.device if generator is None else generator.device
+        order = torch.rand((B, gh * gw), device=sample_device, generator=generator).argsort(dim=1)
+        patch_mask = torch.zeros((B, gh * gw), device=images.device, dtype=torch.bool)
+        patch_mask.scatter_(1, order[:, :count].to(images.device), True)
+        hidden_pixels = patch_mask.view(B, gh, gw).repeat_interleave(p, dim=1).repeat_interleave(p, dim=2)
+        masked_images = images.masked_fill(hidden_pixels[:, None], 0.)
+        pkt, cache = self.encoder.encode_with_cache(masked_images)
+        z = center_fn(pkt) if center_fn is not None else pkt.tokens
+        rec = self.decoder(z, cache, skip_mask_lv1=~patch_mask)
+        return rec, pkt, patch_mask
 
     def flow_loss(self, target_images: torch.Tensor, *, center_fn: Optional[Any] = None) -> torch.Tensor:
         """VAE-Free Rectified Flow velocity loss directly in pixel space (x_0 -> x_1)."""
