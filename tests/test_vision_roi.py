@@ -56,8 +56,8 @@ def test_original_roi_encoding_coordinates_batch_independence_and_caps(mode):
     packets=e.encode_with_rois(full,boxes,frame_id=3,capture_time=1.,available_at=2.,source_id='test')
     crops=crop_and_resize_rois(full,boxes,32);local=e(crops[:,0])
     expected=boxes[:,0,None,:2]+local.slot_coords*(boxes[:,0,None,2:]-boxes[:,0,None,:2])
-    assert torch.equal(packets[1].slot_coords,expected)
-    assert torch.equal(packets[1].tokens,local.tokens) and packets[1].view_id==1
+    assert torch.allclose(packets[1].slot_coords,expected,atol=1e-5,rtol=1e-5)
+    assert torch.allclose(packets[1].tokens,local.tokens,atol=1e-5,rtol=1e-5) and packets[1].view_id==1
     assert torch.equal(packets[1].crop_box,boxes[:,0])
     assert (packets[1].slot_coords>boxes[:,0,None,:2]).all()
     assert (packets[1].slot_coords<boxes[:,0,None,2:]).all()
@@ -68,7 +68,9 @@ def test_original_roi_encoding_coordinates_batch_independence_and_caps(mode):
     for p,q in zip(packets,changed):
         assert torch.equal(p.tokens[0],q.tokens[0]) and torch.equal(p.slot_coords[0],q.slot_coords[0])
     resized=F.interpolate(full,size=(32,32),mode='bilinear',align_corners=False)
-    assert torch.equal(packets[0].tokens,e(resized).tokens)
+    ref_global=e(resized)
+    assert torch.allclose(packets[0].tokens,ref_global.tokens,atol=1e-5,rtol=1e-5)
+    assert torch.equal(e.encode_with_rois(resized,None)[0].tokens,ref_global.tokens)
     direct=e(torch.rand(1,3,32,32))
     assert direct.view_id==0 and direct.crop_box==(0.,0.,1.,1.)
     for empty in (None,[],torch.empty(2,0,4)):
@@ -120,7 +122,8 @@ def test_merged_prefix_frozen_center_gradients_and_high_res_encoder_signal():
     detail[:,:,32:64,32:64]=((xy[:,None]+xy[None,:])%2)*2.-1.
     views=e.encode_with_rois(detail,[(.25,.25,.5,.5)])
     blank=e(torch.zeros(1,3,32,32))
-    assert torch.equal(views[0].tokens,blank.tokens) and not torch.equal(views[1].tokens,blank.tokens)
+    assert torch.allclose(views[0].tokens,blank.tokens,atol=1e-5,rtol=1e-5)
+    assert (views[1].tokens-blank.tokens).abs().max()>1e-2
 
 
 def test_roi_exports_do_not_eagerly_import_torch():

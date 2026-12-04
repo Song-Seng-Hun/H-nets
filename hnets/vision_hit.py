@@ -691,10 +691,31 @@ class VisionHiTEncoder(nn.Module):
         if full_images.shape[-2:] != size:
             global_images = F.interpolate(full_images, size=size, mode='bilinear', align_corners=False)
         metadata = dict(frame_id=frame_id, capture_time=capture_time, available_at=available_at, source_id=source_id)
-        packets = [self(global_images, **metadata)]
+        num_rois = boxes.size(1)
+        if num_rois == 0:
+            return [self(global_images, **metadata)]
         crops = _sample_rois(full_images, boxes, size)
-        for m in range(boxes.size(1)):
-            local = self(crops[:, m], **metadata)
+        B = full_images.size(0)
+        # Batch global + ROI views into one encoder pass to avoid M+1 small GPU launches
+        # while keeping _sample_rois memory-light (no B*M copies of original high-res frames).
+        all_views = torch.cat(
+            [global_images.unsqueeze(0), crops.transpose(0, 1)], dim=0
+        ).reshape((num_rois + 1) * B, self.cfg.in_chans, size[0], size[1])
+        batched = self(all_views, **metadata)
+
+        def _slice_view(idx: int) -> VisionPacket:
+            s, e = idx * B, (idx + 1) * B
+            return replace(
+                batched,
+                tokens=batched.tokens[s:e],
+                valid=batched.valid[s:e],
+                slot_coords=batched.slot_coords[s:e],
+                attn_weights=None if batched.attn_weights is None else batched.attn_weights[s:e],
+            )
+
+        packets = [_slice_view(0)]
+        for m in range(num_rois):
+            local = _slice_view(m + 1)
             box = boxes[:, m]
             mapped = box[:, None, :2] + local.slot_coords.to(box.dtype) * (box[:, None, 2:] - box[:, None, :2])
             shared = bool((box == box[:1]).all())

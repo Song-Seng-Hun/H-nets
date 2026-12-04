@@ -257,12 +257,14 @@ projected = adapter.project_vision(packet)
 # adapter.forward_center(center, packet, text_tokens, text_valid, ...) also works.
 ```
 
-Each view uses the same encoder weights. Global images resize bilinearly to
-cfg.img_size; each ROI crops directly from the original image, never the resized
-global image. No ROI detector or selection policy is added. Caller chooses boxes
-and max_rois (nonnegative integer, default 4); count over budget is rejected
-before encoder work. None/empty boxes return only the global packet. Exactly
-cfg.img_size input with no ROIs preserves the ordinary forward output bit-exact.
+Each view uses the same encoder weights. When M>0, encode_with_rois batches the
+resized global view and all M crops into one [(M+1)*B,C,H,W] encoder forward pass
+(avoiding M+1 small GPU launches while keeping _sample_rois memory-light). Global
+images resize bilinearly to cfg.img_size; each ROI crops directly from the original
+image, never the resized global image. No ROI detector or selection policy is added.
+Caller chooses boxes and max_rois (nonnegative integer, default 4); count over budget
+is rejected before encoder work. None/empty boxes return only the global packet.
+Exactly cfg.img_size input with no ROIs preserves the ordinary forward output bit-exact.
 
 crop_and_resize_rois(full_images, boxes, out_size) returns [B,M,C,Hout,Wout].
 Boxes are shared [M,4] sequences/tensors or per-image [B,M,4] tensors, normalized
