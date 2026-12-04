@@ -301,3 +301,47 @@ grow accordingly. ROI support does not promise better learned recognition or
 RTX 2060 latency. CPU tests verify retained high-frequency signals/gradients,
 coordinate geometry, batch isolation, merged masks and frozen-center autograd;
 GPU accuracy/cost measurement remains separate.
+
+
+## Rectangular input buckets and JEPA
+
+VisionHiTConfig(img_size=(96,160), patch_size=8, window_size=4) now supports
+native rectangular encoding/JEPA/ROI. img_size=int remains unchanged; img_hw
+normalizes it to (H,W) without changing checkpoint keys, parameters or legacy
+square computations. Tuples require two positive integer dimensions. H and W
+must divide by patch_size; each Lv1 grid axis must be even and divisible by
+window_size. Supported examples: (96,160)/(128,224) at p=8 and
+(192,320)/(256,448) at p=16. These are 5:3 / 7:4 buckets, not exactly16:9.
+An exact16:9 example is (288,512), p=8, window_size=4, dynamic encoder-only;
+its larger N has a different compute budget. No automatic letterbox/padding or
+valid-pixel mask is introduced. Choose source/crop aspect and resize policy
+explicitly; resizing a mismatched original to a bucket still distorts aspect.
+
+For grouping_mode='fixed' OR with_decoder=True, each halved Lv2 grid axis must
+also divide by window_size. With p=8, ws=4, (128,192) -> Lv1(16,24) -> Lv2(8,12)
+is compatible. (96,160) -> Lv2(6,10) and (128,224) -> Lv2(8,14) are not.
+VisionHiTDecoder/AutoEncoder also enforce compatible Lv2 geometry even when
+with_decoder was left False. This avoids constructing an unusable decoder.
+
+For dynamic_merge with_decoder=False and incompatible Lv2 windows only,
+encode_with_cache returns cache.h2=None and skips the unused Lv2 projection and
+stage. cache.grid_lv2 remains the actual halved grid; cache.attn_weights keeps
+its coarse K-by-N2 membership shape. h1/direct grouping/slot coords/aux losses
+remain present. Every old compatible cache, including square caches, still
+computes the original h2 exactly. A decoder rejects an unsupported cache clearly.
+Unused Lv2 parameters remain for checkpoint compatibility; expect None gradients
+on that branch rather than treating them as failed learning.
+
+VisionJEPAModel validates images against (C,*vision_cfg.img_hw); masks,
+positional queries and targets use independent Hpatch/Wpatch axes. Teacher EMA,
+visible h1 SIGReg and masked-pixel isolation follow the existing contracts.
+block_patch_mask and VisionJEPAPredictor already accepted rectangular grid_hw;
+their algorithms are reused unchanged. encode_with_rois now uses cfg.img_hw
+for global and crop sizes, preserving the original full-frame coordinate map,
+batched global+ROI forward, metadata and M=0 path. Compatible rectangular
+reconstruction/masked reconstruction and sample_images produce (H,W) outputs.
+
+CPU geometry/gradient/square-parity checks do not verify background-classification
+retention. Keep Gemini's 2k JEPA split/probe/budget fixed to check that separately;
+the short recon-only pilot's background drop is retained evidence, not cleared
+by this API implementation. No GPU training or semantic-quality claim here.

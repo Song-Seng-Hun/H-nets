@@ -39,7 +39,7 @@ class VisionHiTConfig:
     """Configuration for HiT v0.1 fixed-budget vision frontend."""
 
     in_chans: int = 3
-    img_size: int = 256
+    img_size: Union[int, Tuple[int, int]] = 256
     patch_size: int = 16
     t_patch: int = 1
     d_lv1: int = 384
@@ -104,17 +104,29 @@ class VisionHiTConfig:
             raise ValueError("decoder_upsample must be repeat or pixelshuffle")
         if type(self.decoder_shifted_window) is not bool or type(self.decoder_pixel_refine) is not bool or type(self.decoder_group_rel_pos) is not bool:
             raise ValueError("decoder feature flags must be bool")
-        if self.img_size % self.patch_size != 0:
-            raise ValueError("img_size must be divisible by patch_size")
-        grid = self.img_size // self.patch_size
-        if grid % 2 != 0:
-            raise ValueError("Lv1 patch grid must be divisible by 2 for 2x2 pooling")
-        if grid % self.window_size != 0 or (grid // 2) % self.window_size != 0:
-            raise ValueError("Lv1 and Lv2 grids must be divisible by window_size")
+        if type(self.img_size) is not int and (not isinstance(self.img_size, tuple) or len(self.img_size) != 2):
+            raise ValueError("img_size must be a positive int or (height,width) tuple")
+        if any(type(n) is not int or n < 1 for n in self.img_hw):
+            raise ValueError("image dimensions must be positive integers")
+        if type(self.patch_size) is not int or self.patch_size < 1 or type(self.window_size) is not int or self.window_size < 1:
+            raise ValueError("patch_size and window_size must be positive integers")
+        if any(n % self.patch_size for n in self.img_hw):
+            raise ValueError("image dimensions must be divisible by patch_size")
+        grids = tuple(n // self.patch_size for n in self.img_hw)
+        if any(n % 2 or n % self.window_size for n in grids):
+            raise ValueError("Lv1 grids must be even and divisible by window_size")
+        if (self.grouping_mode == "fixed" or self.with_decoder) and any((n // 2) % self.window_size for n in grids):
+            raise ValueError("fixed grouping or decoder requires Lv2 grids divisible by window_size")
         if self.gate_mode not in ("elem", "none"):
             raise ValueError(f"Unsupported gate_mode: {self.gate_mode}")
         if self.d_lv1 % self.heads_lv1 or self.d_lv2 % self.heads_lv2 or self.d_lv3 % self.heads_lv3:
             raise ValueError("Stage dims must be divisible by their head counts")
+
+
+    @property
+    def img_hw(self) -> Tuple[int, int]:
+        """Normalized (height,width); retain legacy scalar img_size unchanged."""
+        return (self.img_size, self.img_size) if type(self.img_size) is int else self.img_size
 
 
 @dataclass(frozen=True)
@@ -141,7 +153,7 @@ class VisionHierarchyCache:
     grid_lv1: Tuple[int, int]
     grid_lv2: Tuple[int, int]
     h1: torch.Tensor
-    h2: torch.Tensor
+    h2: Optional[torch.Tensor]  # None only for dynamic encoder-only incompatible Lv2 grids
     attn_weights: torch.Tensor  # [B, K, N_lv2], coarse unpool weights
     lv1_assign: Optional[torch.Tensor] = None  # [B,K,N1], columns sum to one
     group_ids: Optional[torch.Tensor] = None   # [B,N1], hard visualization only
@@ -682,7 +694,7 @@ class VisionHiTEncoder(nn.Module):
         """
         if type(max_rois) is not int or max_rois < 0:
             raise ValueError("max_rois must be a non-negative integer")
-        boxes, size = _roi_input(full_images, [] if roi_boxes is None else roi_boxes, self.cfg.img_size)
+        boxes, size = _roi_input(full_images, [] if roi_boxes is None else roi_boxes, self.cfg.img_hw)
         if boxes.size(1) > max_rois:
             raise ValueError("ROI count exceeds max_rois")
         if full_images.size(1) != self.cfg.in_chans:
@@ -745,9 +757,16 @@ class VisionHiTEncoder(nn.Module):
             t_in = t_in + time_emb[:, None, :].to(t_in.dtype)
         h1 = self.lv1_stage(t_in, (Hp, Wp))
 
-        h2, H2, W2 = self._downsample_lv1(h1, Hp, Wp)
-        pos2 = make_2d_sincos_pos_embed(H2, W2, self.cfg.d_lv2, h2.device, h2.dtype)
-        h2 = self.lv2_stage(h2 + pos2, (H2, W2))
+        H2, W2 = Hp // 2, Wp // 2
+        lv2_compatible = H2 % self.cfg.window_size == 0 and W2 % self.cfg.window_size == 0
+        if not lv2_compatible and (self.grouper is None or self.cfg.with_decoder):
+            raise ValueError("fixed grouping or decoder requires window-compatible Lv2 cache")
+        h2 = None
+        if lv2_compatible:
+            # Preserve existing square/compatible cache math and parameter shapes.
+            h2, H2, W2 = self._downsample_lv1(h1, Hp, Wp)
+            pos2 = make_2d_sincos_pos_embed(H2, W2, self.cfg.d_lv2, h2.device, h2.dtype)
+            h2 = self.lv2_stage(h2 + pos2, (H2, W2))
 
         assignment = group_ids = aux_loss = None
         if self.grouper is None:
@@ -793,6 +812,8 @@ class VisionHiTDecoder(nn.Module):
 
     def __init__(self, cfg: VisionHiTConfig):
         super().__init__()
+        if any((n // cfg.patch_size // 2) % cfg.window_size for n in cfg.img_hw):
+            raise ValueError("VisionHiTDecoder requires window-compatible Lv2 grids")
         self.cfg = cfg
         self.lv3_to_lv2 = nn.Sequential(RMSNorm(cfg.d_lv3), nn.Linear(cfg.d_lv3, cfg.d_lv2, bias=False))
         self.lv2_skip = nn.Linear(cfg.d_lv2, cfg.d_lv2, bias=False)
@@ -842,6 +863,10 @@ class VisionHiTDecoder(nn.Module):
         B = lv3_tokens.size(0)
         H2, W2 = cache.grid_lv2
         H1, W1 = cache.grid_lv1
+        if H2 % self.cfg.window_size or W2 % self.cfg.window_size:
+            raise ValueError("decoder cannot consume an encoder-only incompatible Lv2 cache")
+        if allow_skip and self.cfg.skip_scale > 0.0 and cache.h2 is None:
+            raise ValueError("decoder skip path requires Lv2 cache states")
 
         if (cache.lv1_assign is None) != (self.lv3_to_lv1 is None):
             raise ValueError("decoder grouping mode and cache assignment do not match")
@@ -994,7 +1019,7 @@ class VisionHiTAutoEncoder(nn.Module):
             raise ValueError("steps must be >= 1")
         dev = device or next(self.parameters()).device
         x = torch.randn(
-            (batch_size, self.cfg.in_chans, self.cfg.img_size, self.cfg.img_size),
+            (batch_size, self.cfg.in_chans, *self.cfg.img_hw),
             device=dev,
             dtype=dtype,
             generator=generator,

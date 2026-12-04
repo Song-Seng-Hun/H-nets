@@ -173,9 +173,9 @@ class VisionJEPAModel(nn.Module):
 
     def _forward(self,images,target_mask,generator):
         cfg=self.vision_cfg
-        if images.ndim!=4 or not images.is_floating_point() or images.shape[1:]!=(cfg.in_chans,cfg.img_size,cfg.img_size) or images.size(0)<1 or cfg.t_patch!=1:
-            raise ValueError('JEPA needs floating [B,C,img_size,img_size] single-frame images matching vision_cfg')
-        b=images.size(0);h=w=cfg.img_size//cfg.patch_size
+        if images.ndim!=4 or not images.is_floating_point() or images.shape[1:]!=(cfg.in_chans,*cfg.img_hw) or images.size(0)<1 or cfg.t_patch!=1:
+            raise ValueError('JEPA needs floating [B,C,H,W] single-frame images matching vision_cfg.img_hw')
+        b=images.size(0);h,w=(n//cfg.patch_size for n in cfg.img_hw)
         if target_mask is None:target_mask=block_patch_mask(b,(h,w),device=images.device,generator=generator)
         elif target_mask.shape!=(b,h*w) or target_mask.dtype!=torch.bool or target_mask.device!=images.device:
             raise ValueError('target_mask must be bool [B,N1] on image device')
