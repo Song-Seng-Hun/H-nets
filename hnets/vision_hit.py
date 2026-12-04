@@ -452,6 +452,8 @@ class DynamicHiTGrouper(nn.Module):
         prev_queries: Optional[torch.Tensor] = None,
         prev_centers: Optional[torch.Tensor] = None,
         carry_alpha: float = 0.0,
+        query_bias: Optional[torch.Tensor] = None,
+        query_strength: float = 0.0,
         return_state: bool = False,
     ):
         """Slot 0 = global DC mean; slots 1..K-1 = dynamic detail clusters over residuals."""
@@ -470,10 +472,21 @@ class DynamicHiTGrouper(nn.Module):
             spatial_scale = F.softplus(self.log_spatial_scale.float()).clamp(0.0, 64.0)
             content_scale = F.softplus(self.log_content_scale.float()).clamp(0.1, 32.0)
             prototypes_fg = F.normalize(self.slot_queries.float(), dim=-1, eps=1e-6)[None]
+            has_qbias = query_bias is not None and query_strength > 0.0
+            rel_bias = (query_strength * query_bias.float().unsqueeze(1)) if has_qbias else None
+            patch_w = (
+                torch.exp((query_strength * query_bias.float()).clamp(-4.0, 4.0)).unsqueeze(1)
+                if has_qbias
+                else None
+            )
             if prev_queries is not None and prev_centers is not None and carry_alpha > 0.0:
                 centers_fg = carry_alpha * prev_centers.float() + (1.0 - carry_alpha) * anchors
                 distance = (centers_fg[:, :, None] - coords[:, None]).square().sum(-1)
-                seeds_fg = torch.softmax(-spatial_scale * distance, dim=-1) @ keys_resid
+                seed_logits = -spatial_scale * distance if rel_bias is None else -spatial_scale * distance + rel_bias
+                seed_w = torch.softmax(seed_logits, dim=-1)
+                if has_qbias:
+                    centers_fg = seed_w @ coords
+                seeds_fg = seed_w @ keys_resid
                 queries_fg = F.normalize(
                     carry_alpha * prev_queries.float() + (1.0 - carry_alpha) * seeds_fg + 0.1 * prototypes_fg,
                     dim=-1,
@@ -482,7 +495,11 @@ class DynamicHiTGrouper(nn.Module):
             else:
                 centers_fg = anchors
                 distance = (centers_fg[:, :, None] - coords[:, None]).square().sum(-1)
-                seeds_fg = torch.softmax(-spatial_scale * distance, dim=-1) @ keys_resid
+                seed_logits = -spatial_scale * distance if rel_bias is None else -spatial_scale * distance + rel_bias
+                seed_w = torch.softmax(seed_logits, dim=-1)
+                if has_qbias:
+                    centers_fg = seed_w @ coords
+                seeds_fg = seed_w @ keys_resid
                 queries_fg = F.normalize(seeds_fg + 0.1 * prototypes_fg, dim=-1, eps=1e-6)
             temperature = min(max(self.temperature, torch.finfo(torch.float32).tiny), torch.finfo(torch.float32).max)
 
@@ -491,8 +508,9 @@ class DynamicHiTGrouper(nn.Module):
                 distance = (centers_fg[:, :, None] - coords[:, None]).square().sum(-1)
                 scores_fg = content_scale * (queries_fg @ keys_resid.transpose(1, 2)) - step_spatial * distance
                 assign_fg = torch.softmax((scores_fg - scores_fg.amax(dim=1, keepdim=True)) / temperature, dim=1)
-                mass_fg = assign_fg.sum(-1, keepdim=True)
-                means_fg = assign_fg / mass_fg.clamp_min(1e-6)
+                weighted_fg = assign_fg if patch_w is None else assign_fg * patch_w
+                mass_fg = weighted_fg.sum(-1, keepdim=True)
+                means_fg = weighted_fg / mass_fg.clamp_min(1e-6)
                 centers_fg = means_fg @ coords
                 if iteration == 0:
                     queries_fg = F.normalize(means_fg @ keys_resid + 0.1 * prototypes_fg, dim=-1, eps=1e-6)
@@ -688,6 +706,71 @@ def merge_vision_packets(packets: Sequence[VisionPacket]) -> VisionPacket:
                    slot_coords=torch.cat([p.slot_coords for p in packets], dim=1),
                    attn_weights=attention, view_id=-1, crop_box=(0., 0., 1., 1.),
                    available_at=max(p.available_at for p in packets))
+
+
+def _morton_2d_key(u: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+    """Interleave 8-bit quantized (u, v) in [0, 1] into a 16-bit Morton Z-order key."""
+    x = (u.clamp(0.0, 1.0) * 255.0).round().to(torch.long)
+    y = (v.clamp(0.0, 1.0) * 255.0).round().to(torch.long)
+    code = torch.zeros_like(x)
+    for bit in range(8):
+        code = code | (((x >> bit) & 1) << (2 * bit)) | (((y >> bit) & 1) << (2 * bit + 1))
+    return code
+
+
+def order_vision_packet(
+    packet: VisionPacket,
+    mode: str = "row_major",
+    *,
+    keep_first: bool = True,
+    row_bins: int = 16,
+) -> VisionPacket:
+    """Sort VisionPacket slots into a consistent 2D spatial order for causal LMs (0 params).
+
+    When keep_first=True (default for DC-residual packets), slot 0 (global DC mean) stays
+    at index 0 while detail slots 1..K-1 are ordered spatially. Invalid slots sort last.
+    """
+    if mode not in ("none", "row_major", "morton"):
+        raise ValueError(f"Unsupported slot order mode: {mode}")
+    if type(keep_first) is not bool:
+        raise ValueError("keep_first must be bool")
+    if type(row_bins) is not int or row_bins < 1:
+        raise ValueError("row_bins must be a positive integer")
+    if mode == "none":
+        return packet
+    B, K, D = packet.tokens.shape
+    start = 1 if (keep_first and K > 1) else 0
+    if K - start <= 1:
+        return packet
+
+    coords = packet.slot_coords[:, start:].float()
+    valid_sub = packet.valid[:, start:]
+    u = coords[..., 0].clamp(0.0, 1.0)
+    v = coords[..., 1].clamp(0.0, 1.0)
+    if mode == "row_major":
+        y_bin = (v * row_bins).floor().clamp(0, row_bins - 1)
+        spatial_key = y_bin + u * 0.9999
+    else:
+        spatial_key = _morton_2d_key(u, v).float()
+    invalid_offset = (~valid_sub).float() * 1e9
+    sub_order = torch.argsort(spatial_key + invalid_offset, dim=1, stable=True) + start
+    if start == 1:
+        first_idx = torch.zeros((B, 1), device=packet.tokens.device, dtype=torch.long)
+        perm = torch.cat([first_idx, sub_order], dim=1)
+    else:
+        perm = sub_order
+
+    tokens = torch.gather(packet.tokens, 1, perm.unsqueeze(-1).expand(-1, -1, D))
+    valid = torch.gather(packet.valid, 1, perm)
+    slot_coords = torch.gather(packet.slot_coords, 1, perm.unsqueeze(-1).expand(-1, -1, 2))
+    attn = None
+    if packet.attn_weights is not None:
+        attn = torch.gather(
+            packet.attn_weights,
+            1,
+            perm.unsqueeze(-1).expand(-1, -1, packet.attn_weights.size(2)),
+        )
+    return replace(packet, tokens=tokens, valid=valid, slot_coords=slot_coords, attn_weights=attn)
 
 
 class VisionHiTEncoder(nn.Module):
@@ -1102,6 +1185,88 @@ class VisionHiTEncoder(nn.Module):
         }
         return packets, cur_state, stats
 
+    def regroup_from_cache(
+        self,
+        cache: VisionHierarchyCache,
+        *,
+        query_vec: Optional[torch.Tensor] = None,
+        patch_bias: Optional[torch.Tensor] = None,
+        query_strength: float = 2.0,
+        frame_id: int = 0,
+        capture_time: float = 0.0,
+        available_at: float = 0.0,
+        source_id: str = "screen",
+    ) -> Tuple[VisionPacket, VisionHierarchyCache]:
+        """Re-run only DynamicHiTGrouper + Lv3 on cached Lv1 features with an optional query bias.
+
+        Skips PatchEmbed3D and WindowVisionStage completely. Slot 0 (global DC mean) stays
+        unbiased while detail slots 1..K-1 shift toward high-relevance patches.
+        """
+        if self.grouper is None or not self.cfg.grouping_dc_residual:
+            raise ValueError("regroup_from_cache requires dynamic_merge with grouping_dc_residual=True")
+        if query_vec is not None and patch_bias is not None:
+            raise ValueError("Pass either query_vec or patch_bias, not both")
+        if isinstance(query_strength, bool) or not isinstance(query_strength, (int, float)) or not math.isfinite(query_strength) or query_strength < 0.0:
+            raise ValueError("query_strength must be finite and non-negative")
+
+        h1 = cache.h1
+        B, N1, D1 = h1.shape
+        Hp, Wp = cache.grid_lv1
+        if Hp * Wp != N1 or D1 != self.cfg.d_lv1:
+            raise ValueError("cache.h1 shape does not match cache.grid_lv1 or cfg.d_lv1")
+
+        bias: Optional[torch.Tensor] = None
+        if query_vec is not None:
+            if query_vec.ndim != 2 or query_vec.shape != (B, D1) or query_vec.device != h1.device or not query_vec.is_floating_point():
+                raise ValueError(f"query_vec must be floating [{B}, {D1}] on cache.h1 device")
+            with torch.autocast(device_type=h1.device.type, enabled=False):
+                h_in = self.grouper.in_norm(h1).float()
+                h_resid = h_in - h_in.mean(dim=1, keepdim=True)
+                h_norm = F.normalize(h_resid, dim=-1, eps=1e-6)
+                q_norm = F.normalize(query_vec.float(), dim=-1, eps=1e-6)
+                sim = torch.bmm(h_norm, q_norm.unsqueeze(-1)).squeeze(-1)
+                bias = (sim - sim.mean(dim=-1, keepdim=True)) / sim.std(dim=-1, keepdim=True).clamp_min(1e-4)
+        elif patch_bias is not None:
+            if patch_bias.shape != (B, N1) or patch_bias.device != h1.device or not patch_bias.is_floating_point():
+                raise ValueError(f"patch_bias must be floating [{B}, {N1}] on cache.h1 device")
+            bias = patch_bias
+
+        coords = make_grid_coords(Hp, Wp, h1.device, h1.dtype).expand(B, -1, -1)
+        slots, slot_coords, assignment, group_ids, aux_loss = self.grouper._forward_dc_residual(
+            h1, coords, query_bias=bias, query_strength=float(query_strength), return_state=False
+        )
+        coarse = assignment.view(B, self.cfg.num_slots, Hp // 2, 2, Wp // 2, 2).mean(dim=(3, 5))
+        coarse = coarse.reshape(B, self.cfg.num_slots, -1)
+        coarse = coarse / coarse.sum(-1, keepdim=True).clamp_min(1e-6)
+        attn_weights = assignment / assignment.sum(-1, keepdim=True).clamp_min(1e-6)
+
+        if self.lv3_registers is not None:
+            regs = self.lv3_registers.expand(B, -1, -1).to(slots.dtype)
+            lv3_out = self.lv3_block(torch.cat([regs, slots], dim=1))[:, self.cfg.n_registers :]
+        else:
+            lv3_out = self.lv3_block(slots)
+
+        out_tokens = self.out_norm(lv3_out)
+        valid = torch.ones((B, self.cfg.num_slots), device=out_tokens.device, dtype=torch.bool)
+        pkt = VisionPacket(
+            tokens=out_tokens,
+            valid=valid,
+            slot_coords=slot_coords,
+            attn_weights=attn_weights,
+            frame_id=frame_id,
+            capture_time=capture_time,
+            available_at=available_at,
+            source_id=source_id,
+        )
+        new_cache = replace(
+            cache,
+            attn_weights=coarse,
+            lv1_assign=assignment,
+            group_ids=group_ids,
+            aux_loss=aux_loss,
+        )
+        return pkt, new_cache
+
 
 class VisionHiTDecoder(nn.Module):
     """Symmetric VAE-Free HiT U-Net pixel decoder (K=32, 1024 -> 64, 768 -> 256, 384 -> RGB)."""
@@ -1342,9 +1507,20 @@ class CentralPrefixAdapter(nn.Module):
         `last_pos + 1..K` for append), preventing dt=0 no-update bugs in Lattice.
     """
 
-    def __init__(self, center_dim: int = 1024, init_scale: float = 0.1):
+    def __init__(
+        self,
+        center_dim: int = 1024,
+        init_scale: float = 0.1,
+        *,
+        slot_order: str = "none",
+        keep_first_slot: bool = True,
+    ):
         super().__init__()
+        if slot_order not in ("none", "row_major", "morton"):
+            raise ValueError(f"Unsupported slot_order: {slot_order}")
         self.center_dim = center_dim
+        self.slot_order = slot_order
+        self.keep_first_slot = bool(keep_first_slot)
         self.vis_norm = RMSNorm(center_dim)
         self.vis_proj = nn.Linear(center_dim, center_dim, bias=False)
         self.coord_embed = nn.Linear(2, center_dim, bias=True)
@@ -1355,6 +1531,11 @@ class CentralPrefixAdapter(nn.Module):
         self.text_w1 = nn.Linear(center_dim, center_dim // 4, bias=False)
         self.text_w2 = nn.Linear(center_dim // 4, center_dim, bias=False)
         nn.init.zeros_(self.text_w2.weight)
+
+    def _prepare_packet(self, packet: VisionPacket) -> VisionPacket:
+        if self.slot_order == "none":
+            return packet
+        return order_vision_packet(packet, mode=self.slot_order, keep_first=self.keep_first_slot)
 
     def project_vision(self, packet: VisionPacket) -> torch.Tensor:
         h = self.vis_proj(self.vis_norm(packet.tokens)) + self.coord_embed(packet.slot_coords.to(packet.tokens.dtype))
@@ -1382,6 +1563,7 @@ class CentralPrefixAdapter(nn.Module):
             )
             return center(text_tokens, valid=text_valid, observed_ids=None, byte_pos=pos, cum_ratio=cum_ratio)
 
+        vision_packet = self._prepare_packet(vision_packet)
         B, M, D = text_tokens.shape
         K = vision_packet.tokens.size(1)
         vis_in = self.project_vision(vision_packet).to(text_tokens.dtype)
@@ -1453,6 +1635,7 @@ class CentralPrefixAdapter(nn.Module):
         """Append a single-row (B=1) VisionPacket at the current time cursor."""
         if vision_packet.tokens.size(0) != 1:
             raise ValueError("Streaming append expects batch size 1")
+        vision_packet = self._prepare_packet(vision_packet)
         base_state = dict(center_state) if center_state else {}
         if not bool(vision_packet.valid.all()):
             valid_idx = vision_packet.valid[0].nonzero(as_tuple=True)[0]

@@ -373,3 +373,22 @@ frame-0 output matches `forward()` bit-for-bit.
   improved moving-object slot stability (`38.3% -> 45.8-46.7%`), cut streaming
   latency by `2.8x` (`59.3 -> 21.0 ms`), and skipped `24.9%` (real) / `91.8%`
   (pause+move) windows. Threshold tuning for real noisy video remains caller-controlled.
+
+
+## Causal slot ordering (N1) and query-guided regrouping
+
+Both features add zero parameters and preserve `strict=True` checkpoint loading:
+
+- **`order_vision_packet(packet, mode="row_major" | "morton" | "none", keep_first=True)`**
+  and `CentralPrefixAdapter(..., slot_order="none" | "row_major" | "morton")`:
+  keeps slot 0 (global DC mean) pinned at index 0 while sorting detail slots
+  `1..K-1` into a consistent 2D spatial order (applying the identical permutation
+  to `tokens`, `valid`, `slot_coords`, and `attn_weights`, with invalid slots last).
+  Default `slot_order="none"` keeps all existing prefix/append paths bit-exact.
+- **`VisionHiTEncoder.regroup_from_cache(cache, query_vec=None, patch_bias=None, query_strength=2.0)`**:
+  reuses cached `Lv1` features (`cache.h1`) and re-runs only `DynamicHiTGrouper`
+  + `Lv3`, skipping `PatchEmbed3D` and `WindowVisionStage` (`19.15 ms -> 15.12 ms`,
+  `1.27x` faster on RTX 2060 `B=4`). Slot 0 (DC) stays unbiased while detail
+  slots shift toward high-relevance patches; `query_strength=0.0` / `None`
+  matches `encode_with_cache` bit-for-bit. Multimodal text-to-query semantic
+  gains remain pending LM alignment training.
