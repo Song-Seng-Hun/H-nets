@@ -392,3 +392,28 @@ Both features add zero parameters and preserve `strict=True` checkpoint loading:
   slots shift toward high-relevance patches; `query_strength=0.0` / `None`
   matches `encode_with_cache` bit-for-bit. Multimodal text-to-query semantic
   gains remain pending LM alignment training.
+
+
+## Opt-in Vision Weight Programming (`hnets.vision_wp`)
+
+`apply_vision_weight_programming(model, preset="balanced" | "zero_shot", seed=314159)`
+mutates a freshly constructed `VisionHiTEncoder` in-place with zero extra
+parameters, zero frozen weights, global-RNG invariance, and 100% `strict=True`
+checkpoint compatibility:
+
+- **`preset="balanced"` (default, VWP C4 — 5-round RTX 2060 winner)**:
+  Opponent-Color (`Y, RG, BY`) 2D DCT + multi-scale oriented Gabor +
+  center-surround DoG + 2D Haar + QR orthogonal completion in `patch_embed.proj`,
+  energy-preserving orthogonalization across `lv1`/`lv2`/`lv3` blocks, grouper,
+  and `lv3_registers`, plus asymmetric attention gate bias (`lv1=2.0`, `lv3=0.4`).
+  In the frozen 200-step RTX 2060 Image (`Imagenette2-160`) + Video
+  (`UCF101-subset`) JEPA pilot (`bench_vwp_v1.py`), composite score improved
+  `47.32 -> 51.13 (+3.81)` (`Img 42.0%`, `UCF 37.9%`, `L/R 67.7%`, `EffR 2.93%`).
+- **`preset="zero_shot"` (VWP G3 — Step-0 winner)**:
+  Same V1 + orthogonal backbone with symmetric `gate_bias=0.4` and direct
+  noise-free V1 descriptor routing in `grouper.key_proj` (Step-0 composite
+  `44.30 -> 46.01`, beating 200-step random baseline at Step 0 on Image/UCF/AoT).
+- **Limits**: Verified on CPU (`tests/test_vision_wp.py`) and single-seed
+  200-step RTX 2060 development benchmarks; multi-seed and long-horizon
+  pretraining gains remain to be confirmed.
+
