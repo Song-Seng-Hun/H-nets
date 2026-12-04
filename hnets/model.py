@@ -1858,28 +1858,35 @@ def _stream_stage(m: HNetStage, x, state, observed_id, byte_pos, cum_ratio, repl
     if trace is not None:
         for index, (pos, prob, nat, choice) in enumerate(zip(positions[0].tolist(), p[0].detach().tolist(), natural[0].tolist(), chosen[0].tolist())):
             trace.append({'row': row, 'level': m.level_idx, 'index': count + index, 'byte_pos': pos, 'p': prob, 'natural': nat, 'chosen': choice})
-    z = m.bottleneck_norm(m.bottleneck_lift(m.up_proj(h)))
     selected = chosen[0].nonzero(as_tuple=True)[0]
     inner_state = s.get('inner')
     last_selected = s.get('last_selected_byte_pos')
-    down_in = z
-    if selected.numel():
-        zi, inner_state = _stream_body(m.inner, z[:, selected], inner_state, None, positions[:, selected], cum_ratio * m.spec.target_ratio, replay, trace, row, central_hook)
-        down_in = z.index_copy(1, selected, zi)
-        last_selected = int(positions[0, selected[-1]])
-    zd = m.down_proj(down_in)
-    with torch.amp.autocast(device_type=x.device.type, enabled=False):
-        refresh = torch.sigmoid(m.dechunk.refresh_logit.float()).view(1, 1, -1, 1)
-        value = zd.float().view(1, L, m.dechunk.n_heads, -1)
-        gate = b.float().view(1, L, 1, 1) * refresh
-        a, add = 1 - gate, gate * value
-        if 'dechunk' in s:
-            add = torch.cat([add[:, :1] + a[:, :1] * s['dechunk'].unsqueeze(1), add[:, 1:]], dim=1)
-        else:
-            a = torch.cat([torch.zeros_like(a[:, :1]), a[:, 1:]], dim=1)
-            add = torch.cat([value[:, :1], add[:, 1:]], dim=1)
-        values = _parallel_affine_scan(a, add)
-    hd = values.reshape_as(zd).to(zd.dtype)
+    if not selected.numel() and 'dechunk' in s and not m.training and not torch.is_grad_enabled():
+        prev_dechunk = s['dechunk']
+        out_dtype = torch.get_autocast_dtype(x.device.type) if torch.is_autocast_enabled(x.device.type) else h.dtype
+        hd = prev_dechunk.reshape(1, 1, -1).expand(1, L, -1).to(out_dtype)
+        next_dechunk = prev_dechunk
+    else:
+        z = m.bottleneck_norm(m.bottleneck_lift(m.up_proj(h)))
+        down_in = z
+        if selected.numel():
+            zi, inner_state = _stream_body(m.inner, z[:, selected], inner_state, None, positions[:, selected], cum_ratio * m.spec.target_ratio, replay, trace, row, central_hook)
+            down_in = z.index_copy(1, selected, zi)
+            last_selected = int(positions[0, selected[-1]])
+        zd = m.down_proj(down_in)
+        with torch.amp.autocast(device_type=x.device.type, enabled=False):
+            refresh = torch.sigmoid(m.dechunk.refresh_logit.float()).view(1, 1, -1, 1)
+            value = zd.float().view(1, L, m.dechunk.n_heads, -1)
+            gate = b.float().view(1, L, 1, 1) * refresh
+            a, add = 1 - gate, gate * value
+            if 'dechunk' in s:
+                add = torch.cat([add[:, :1] + a[:, :1] * s['dechunk'].unsqueeze(1), add[:, 1:]], dim=1)
+            else:
+                a = torch.cat([torch.zeros_like(a[:, :1]), a[:, 1:]], dim=1)
+                add = torch.cat([value[:, :1], add[:, 1:]], dim=1)
+            values = _parallel_affine_scan(a, add)
+        hd = values.reshape_as(zd).to(zd.dtype)
+        next_dechunk = values[:, -1].clone() if L > 1 else values[:, -1]
     if m.spec.skip_scale > 0:
         hd = hd + m.spec.skip_scale * m.skip_proj(m.skip_dropout(h))
     hd, dec = _stream_stack(hd, m.decoder, m.dec_attnres, s.get('decoder'))
@@ -1899,7 +1906,7 @@ def _stream_stage(m: HNetStage, x, state, observed_id, byte_pos, cum_ratio, repl
                     last_start_byte = token
                 if not 0x80 <= token < 0xc0:
                     script = cur_scr
-    new = {'encoder': enc, 'decoder': dec, 'router_key': k[:, -1:].clone() if L > 1 else k[:, -1:], 'byte_tail': tail, 'last_start_byte': last_start_byte, 'previous_script': script, 'utf8_remaining': need, 'is_doc_start': False, 'dechunk': values[:, -1].clone() if L > 1 else values[:, -1], 'inner': inner_state, 'count': count + L, 'last_selected_byte_pos': last_selected}
+    new = {'encoder': enc, 'decoder': dec, 'router_key': k[:, -1:].clone() if L > 1 else k[:, -1:], 'byte_tail': tail, 'last_start_byte': last_start_byte, 'previous_script': script, 'utf8_remaining': need, 'is_doc_start': False, 'dechunk': next_dechunk, 'inner': inner_state, 'count': count + L, 'last_selected_byte_pos': last_selected}
     return m.dec_norm(hd), new
 
 

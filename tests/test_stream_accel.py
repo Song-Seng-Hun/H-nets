@@ -65,6 +65,44 @@ def test_action_prefix_keeps_future_text_payload_validation():
                 a.generate_action_chunk(h,[st],commit_prefix=1,first_step_only=flag)
         finally:hook.remove()
 
+def test_stream_stage_skips_non_boundary_projections_with_exact_parity():
+    m = tiny()
+    prompt = torch.tensor([[256, 65]])
+    cont1 = torch.tensor([[0x80]])
+    cont3 = torch.tensor([[0x80, 0x81, 0x82]])
+    with torch.no_grad():
+        base = m.prefill(prompt)
+    calls = []
+    hooks = [
+        mod.register_forward_hook(lambda mod, inp, out, name=name: calls.append(name))
+        for name, mod in (
+            ('up_proj', m.body.up_proj),
+            ('bottleneck_lift', m.body.bottleneck_lift),
+            ('bottleneck_norm', m.body.bottleneck_norm),
+            ('down_proj', m.body.down_proj),
+        )
+    ]
+    try:
+        for use_step, seg in ((True, cont1), (False, cont3)):
+            calls.clear()
+            with torch.no_grad():
+                c_fast = copy.deepcopy(base['cache'])
+                fast = m.step(seg, c_fast) if use_step else m.prefill(seg, cache=c_fast)
+            assert calls == [], f'expected 0 projection calls on non-boundary eval step, got {calls}'
+            with torch.enable_grad():
+                c_ref = copy.deepcopy(base['cache'])
+                ref = m.step(seg, c_ref) if use_step else m.prefill(seg, cache=c_ref)
+            assert len(calls) == 4
+            assert torch.equal(fast['logits'], ref['logits'].detach())
+            assert torch.equal(fast['cache'].rows[0]['body']['dechunk'], ref['cache'].rows[0]['body']['dechunk'].detach())
+            m.zero_grad(set_to_none=True)
+            ref['logits'].sum().backward()
+            assert m.body.router.hint_proj.weight.grad is not None
+    finally:
+        for h in hooks:
+            h.remove()
+
+
 @pytest.mark.skipif(os.environ.get('HNETS_GPU_TEST')!='1',reason='explicit GPU regression; CPU suite never allocates CUDA')
 def test_cuda_inference_transition_budget_and_owned_state():
     m=HierarchicalHNetLM(HierarchicalHNetConfig(center=CenterSpec(dim=64,pattern='GGA',head_dim=16,lattice_dim=16,gate_rank=16),n_depth_regs=2,attnres_dyn_rank=8)).cuda().eval().requires_grad_(False)
