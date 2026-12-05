@@ -7,6 +7,8 @@
 
 # H-nets — Hierarchical Byte-Level LM (H-Net × Stable GDN-2)
 
+**License: [PolyForm Noncommercial 1.0.0](LICENSE) — noncommercial use; separate permission required for commercial use outside the license's permitted purposes.**
+
 Pure-PyTorch **N-level hierarchical UTF-8 byte-level language model** (tokenizer-free, `vocab=258`) combining dynamic chunking (**H-Net**) with **Stable Gated DeltaNet-2 (GDN-2)**, **GQA Gated Attention**, **Weight Programming (WP v7)**, and **NorMuon + WSD** — designed to train cleanly even on a single **6GB consumer GPU** via progressive growing (`L1 → 2L → 3L`).
 
 ---
@@ -198,9 +200,16 @@ print(res["formatted"])
 
 ## License
 
-This project is licensed under the [Apache License 2.0](LICENSE).
+Project-owned code is available under the **[PolyForm Noncommercial License 1.0.0](LICENSE)**.
+
+- Noncommercial use, modification, and redistribution are permitted under the license, including its personal-use and qualifying-organization provisions.
+- Commercial use outside those permitted purposes requires a separate written license from the copyright holder. Contact [Song-Seng-Hun](https://github.com/Song-Seng-Hun) to discuss permission.
+- Keep the license and the [Required Notice](NOTICE) with redistributions.
+- Third-party software, model weights, datasets, and other assets retain their own licenses and notices; this project license does not replace them or grant rights to them.
+
+**상업용 이용은 별도 서면 허가가 필요합니다. 비상업적 이용 범위와 예외는 LICENSE 원문을 따릅니다.**
 
 ### Independent Implementation & Disclaimer
 - This repository is an independent, clean-room pure-PyTorch implementation inspired by publicly available research papers (including H-Net, Gated DeltaNet-2 / Stable GDN-2, Memory Mosaics, DepthAttnRes, and NorMuon).
 - It does not copy or include source code or pretrained weights from the respective official repositories (which may carry different licenses, such as MIT, Apache-2.0, or non-commercial research licenses).
-- Provided "as is" under Apache-2.0 without warranty; users are responsible for verifying any third-party patents or compliance requirements for their intended (including commercial) use.
+- Provided "as is" without warranty under the terms of LICENSE; users are responsible for applicable third-party rights and compliance requirements.
