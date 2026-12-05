@@ -44,6 +44,24 @@ Pure-PyTorch **N-level hierarchical UTF-8 byte-level language model** (tokenizer
 > - **Stage 2 (`2L_110M`)**: During WSD cosine decay (steps 3,750–5,000), held-out eval dropped from `1.9904` (step 3,500) to `1.8867` (step 5,000).
 > - **Stage 3 (`3L_150M_384`)**: SVD bridge transplant preserved 2L alignment (`3.1526` random → `1.9083` Step-0), surpassed `2L_110M` best (`1.8867`) within 400 steps (`1.8760`), and completed all 5,000 steps via T4 → local 6GB relay (`step_05000.pt` fixed eval **`1.8452`**) as the official text base for multimodal experiments.
 
+### Vision HiT Image / Video-Frame Training (2026-12-05)
+
+| Run | Model & Recipe | Hardware | Updates | Image Probe | Video Probe | Development Score | Status |
+| :--- | :--- | :--- | :---: | :---: | :---: | :---: | :--- |
+| Vision JEPA | Small VisionHiT (`d=192/384/512`, `dynamic_merge`, 32 slots), C4 balanced init; 128×128, batch 16 | RTX 2060 6GB | 5,000 / 5,000 | 52.80% / 51.40% | 41.75% / 43.69% | 55.05 / 54.09 | Completed; best @ 4,500 / final @ 5,000 |
+
+> - **Data & objective**: 9,469 Imagenette training images + 291 UCF training clips (16 cached frames each); each batch mixes 8 images and 8 sampled video frames. Single-frame masked JEPA, without a temporal training objective. AdamW + cosine decay, FP16 + GradScaler, EMA teacher; 5,000 successful updates / 5,002 attempts (2 initial AMP overflow skips).
+> - **Evaluation**: Image/video accuracy uses development ridge probes; the composite score is also a development metric. Probe regularization is selected using evaluation accuracy, and the historical UCF probe combines validation/test clips. These results are exploratory, not independent confirmation. Best and final columns refer to the same respective checkpoints, not per-metric maxima.
+> - **Actual encoder path**: Patch embedding → Lv1 local-window attention (`256 × 192`) → global detail grouping (`32 × 512`) → slot attention. In this dynamic configuration, the separate 384-dimensional fixed-grid Lv2 branch does not feed the output slots. This run does not establish the text model's symmetric `384 → 768 → 1024` hierarchy.
+
+### Vision HiT Grouping Samples (EMA @ step 4,500)
+
+> **Left → right**: original input, fixed Lv1 local-attention windows, actual global detail-slot grouping. Yellow lines separate different group IDs on the 8×8-pixel patch grid. Global grouping can join disconnected patches, with a learned spatial-distance bias; colors reuse a palette and do not denote semantic classes. Global DC slot 0 is excluded from spatial ownership. The right column is not an artificial 2×2 pooled map.
+>
+> Fixed validation examples: Imagenette indices 0 / 250 / 499 and UCF validation clip 0 at frames 0 / 7 / 15. Samples were chosen before rendering, without selecting for boundary quality. Video panels are per-frame grouping views, not verified object tracks.
+
+![Vision HiT grouping: original images and video frames, Lv1 local windows, and global detail groups at step 4500](assets/vision-hit-5k-grouping.png)
+
 ### 3-Level Hierarchical Chunking Samples (`3L_150M_384` @ step 1,000, `temp=0.8`, tokenizer-free)
 > Separate `L1` (`r ≈ 0.25`) and `L2` (`r ≈ 0.33` of L1) boundaries on actual step-1,000 generations. Note: total 3L data seen so far is ~16.4 MB across `ko/en/ja`, so semantic coherence is still in an early stage while L1 learns syllable/word splits and L2 begins grouping multi-word phrases.
 
