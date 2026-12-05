@@ -1,3 +1,11 @@
+# Reference-derived portions: chunked Gated DeltaNet Torch fallback, adapted
+# from Hugging Face Transformers v5.3.0 (Qwen3.5).
+# Copyright 2025 The Qwen Team and The HuggingFace Inc. team. All rights reserved.
+# Licensed under the Apache License, Version 2.0 for those portions;
+# see ../LICENSES/Apache-2.0.txt and https://www.apache.org/licenses/LICENSE-2.0.
+# Provided AS IS, without warranties or conditions of any kind.
+# Changes: separate erase/write beta, head expansion and native stack integration.
+# Project-owned additions: Copyright 2026 Song-Seng-Hun; root LICENSE applies.
 """
 Qwen3.5-0.8B-Base Native Center Stack with Function-Preserving GDN-2 Upgrade.
 

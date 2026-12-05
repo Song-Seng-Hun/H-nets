@@ -1,1 +1,17 @@
 Required Notice: Copyright 2026 Song-Seng-Hun (https://github.com/Song-Seng-Hun)
+
+Third-party / reference-derived portions (not exclusively licensed by this project):
+
+hnets/qwen35_center.py, chunked Gated DeltaNet fallback:
+Copyright 2025 The Qwen Team and The HuggingFace Inc. team. All rights reserved.
+Apache License 2.0; LICENSES/Apache-2.0.txt.
+Source: https://github.com/huggingface/transformers/blob/v5.3.0/src/transformers/models/qwen3_5/modeling_qwen3_5.py
+Modified for separate erase/write gates, head expansion and native integration.
+
+hnets/optim.py, zeropower_via_newtonschulz5 reference-derived helper:
+Copyright (c) 2024 Keller Jordan. MIT; LICENSES/MIT-Muon.txt.
+Source: https://github.com/KellerJordan/Muon/blob/master/muon.py
+Modified for FP32 norm-first, native dtype selection and finite checks.
+
+The root noncommercial license applies to project-owned material, not as a
+replacement for the above upstream grants. Dependency and model terms are separate.

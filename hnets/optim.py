@@ -1,3 +1,8 @@
+# zeropower_via_newtonschulz5 reference-derived portion:
+# Copyright (c) 2024 Keller Jordan; MIT license, see ../LICENSES/MIT-Muon.txt.
+# Source: https://github.com/KellerJordan/Muon/blob/master/muon.py
+# Changes: FP32 norm-first, native CUDA dtype selection and finite-value checks.
+# Project-owned optimizer additions retain the root LICENSE.
 """Pure-PyTorch NorMuon + Momentum Warmup + Cautious Weight Decay + WSD Schedule."""
 
 from __future__ import annotations

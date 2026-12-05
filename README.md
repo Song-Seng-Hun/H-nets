@@ -209,7 +209,7 @@ Project-owned code is available under the **[PolyForm Noncommercial License 1.0.
 
 **상업용 이용은 별도 서면 허가가 필요합니다. 비상업적 이용 범위와 예외는 LICENSE 원문을 따릅니다.**
 
-### Independent Implementation & Disclaimer
-- This repository is an independent, clean-room pure-PyTorch implementation inspired by publicly available research papers (including H-Net, Gated DeltaNet-2 / Stable GDN-2, Memory Mosaics, DepthAttnRes, and NorMuon).
-- It does not copy or include source code or pretrained weights from the respective official repositories (which may carry different licenses, such as MIT, Apache-2.0, or non-commercial research licenses).
+### Implementation & Disclaimer
+- This repository is primarily a project-authored pure-PyTorch implementation inspired by published research. Reference-derived numerical routines are identified in [NOTICE](NOTICE) and retain their original Apache-2.0 or MIT terms; project-owned additions remain under the root LICENSE.
+- Pretrained weights are not bundled. Optional model loaders, external datasets and dependencies have separate terms. See [licensing and third-party components](docs/LICENSING.md).
 - Provided "as is" without warranty under the terms of LICENSE; users are responsible for applicable third-party rights and compliance requirements.
