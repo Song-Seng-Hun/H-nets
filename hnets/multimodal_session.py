@@ -11,6 +11,7 @@ from threading import RLock
 from uuid import uuid4
 from typing import Callable,Dict,Optional,Sequence,TYPE_CHECKING
 import math
+import warnings
 import torch
 from torch import nn
 
@@ -18,6 +19,7 @@ from .model import HierarchicalHNetLM,HNetStage,RMSNorm,StreamingState,_stream_c
 from .vision_hit import CentralPrefixAdapter,VisionPacket
 from .action_hnet import ActionHNet,ActionHNetConfig
 from .action_codec import ActionState
+from .stream_accel import CenterGraphRunner,GraphCaptureError,GraphAllocationError
 if TYPE_CHECKING:
     from .audio_hnet import AudioCentralAdapter,AudioPacket
 
@@ -151,7 +153,7 @@ class MultimodalSession:
                  action_model: Optional[ActionHNet]=None,audio_adapter: Optional['AudioCentralAdapter']=None,
                  platon_fusion: Optional[PlatonSlotFusion]=None,
                  central_cum_ratio: float=1.,max_center_tokens: int=2048,session_epoch: Optional[str]=None,
-                 use_cuda_graph: bool=False,max_graph_entries: int=32,rolling_window: bool=False,
+                 use_cuda_graph: Optional[bool]=None,max_graph_entries: int=32,rolling_window: bool=False,
                  sash_config: Optional[SashConfig]=None):
         if not math.isfinite(central_cum_ratio) or central_cum_ratio<=0 or type(max_center_tokens) is not int or max_center_tokens<1:
             raise ValueError('invalid central time policy/budget')
@@ -173,17 +175,25 @@ class MultimodalSession:
         self.central_cum_ratio=float(central_cum_ratio)
         self.max_center_tokens=max_center_tokens
         self.rolling_window=rolling_window
+        # The measured real-time path uses the existing caller-owned runner.
+        # Decide at dispatch: a session can also serve CPU/grad/training events.
+        self._auto_cuda_graph=use_cuda_graph is None and rolling_window and sash_config is None
+        self._max_graph_entries=max_graph_entries
         self.graph_runner=center.create_cuda_graph_runner(max_graph_entries=max_graph_entries,max_center_tokens=max_center_tokens if rolling_window else None) if use_cuda_graph else None
         self._lock=RLock(); self._active=False
+        self._graph_process_failed=False
         self.reset(session_epoch=session_epoch)
 
     def reset(self,*,session_epoch: Optional[str]=None,base_revision: Optional[int]=None) -> None:
         """Atomic local episode reset; process-side holds need a separate STOP ack."""
         with self._lock:
             if self._active: raise SessionConflict('cannot reset inside an event')
+            if self._graph_process_failed:raise GraphCaptureError('CUDA capture failed; session.reset() cannot repair it. Discard and restart this process.')
             if base_revision is not None and base_revision!=self.revision:
                 raise SessionConflict('stale reset revision')
             self.clear_cuda_graphs()
+            self._auto_graph_disabled=False;self._graph_capture_failures=0
+            self._graph_capture_failure_reason=None;self._graph_budget_warned=False
             self.session_epoch=session_epoch or uuid4().hex
             self.revision=0; self.event_seq=0; self.last_available_at_ms=-1
             self.center_state=None; self.text_cache=None; self.last_hidden=None
@@ -195,6 +205,16 @@ class MultimodalSession:
 
     def clear_cuda_graphs(self):
         if self.graph_runner is not None: self.graph_runner.clear()
+
+    def cuda_graph_stats(self) -> dict:
+        """Diagnostic snapshot; counters/recovery policy are scoped to this epoch."""
+        with self._lock:
+            runner=self.graph_runner
+            return dict(automatic=self._auto_cuda_graph,automatic_disabled=self._auto_graph_disabled,
+                        process_restart_required=self._graph_process_failed,
+                        capture_failures=self._graph_capture_failures,capture_failure_reason=self._graph_capture_failure_reason,
+                        entries=0 if runner is None else len(runner.entries),max_entries=self._max_graph_entries,
+                        replays=0 if runner is None else runner.replays,native_calls=0 if runner is None else runner.native_calls)
 
     def stamp(self,available_at_ms: int,*,source: str='host',capture_ms: int=0,
               frame_seq: Optional[int]=None,target_version: str='') -> EventStamp:
@@ -208,6 +228,7 @@ class MultimodalSession:
     def _event(self,stamp: EventStamp,kind: str,work: Callable[[],dict]) -> dict:
         with self._lock:
             if self._active: raise SessionConflict('reentrant public event')
+            if self._graph_process_failed:raise GraphCaptureError('CUDA capture failed; discard and restart this process before another event.')
             if stamp.session_epoch!=self.session_epoch or stamp.base_revision!=self.revision or stamp.event_seq!=self.event_seq+1:
                 raise SessionConflict('stale epoch/revision/event sequence')
             if stamp.available_at_ms<self.last_available_at_ms:
@@ -287,7 +308,30 @@ class MultimodalSession:
                 old['blocks']=tuple(blocks);old['count']=count-drop
         if n==0: return tokens
         pos=torch.arange(total,total+n,device=tokens.device,dtype=torch.long).unsqueeze(0)
-        y,core=_stream_center(self.center,tokens,old,pos,self.central_cum_ratio,graph_runner=self.graph_runner)
+        runner=self.graph_runner
+        if self._auto_cuda_graph:
+            if not self._auto_graph_disabled and tokens.is_cuda and not self.center.training and not torch.is_grad_enabled():
+                if runner is None:
+                    runner=self.center.create_cuda_graph_runner(max_graph_entries=self._max_graph_entries,max_center_tokens=self.max_center_tokens)
+                    self.graph_runner=runner
+            else:runner=None
+        try:
+            y,core=_stream_center(self.center,tokens,old,pos,self.central_cum_ratio,graph_runner=runner)
+        except GraphCaptureError as error:
+            self._graph_capture_failures+=1
+            self._graph_capture_failure_reason=str(error)
+            fatal=not isinstance(error,GraphAllocationError)
+            if fatal:self._graph_process_failed=True
+            if not self._auto_cuda_graph or runner is None:raise
+            self._auto_graph_disabled=True
+            self.clear_cuda_graphs()
+            if fatal:raise
+            warnings.warn(f'Automatic CUDA graphs disabled until session.reset(): {error}',RuntimeWarning,stacklevel=2)
+            # Streaming math is functional; retry from the untouched event state.
+            y,core=_stream_center(self.center,tokens,old,pos,self.central_cum_ratio)
+        if isinstance(runner,CenterGraphRunner) and runner.native_calls and not self._graph_budget_warned:
+            self._graph_budget_warned=True
+            warnings.warn('CUDA graph cache budget reached; unseen shapes use native execution. Inspect session.cuda_graph_stats().',RuntimeWarning,stacklevel=2)
         self.center_state={**old,**core,**(metadata or {})}
         if self.rolling_window or self.sash_config is not None: self.center_state['total_count']=total+n
         self.last_hidden=y[:,-1:]; self.last_kind=kind

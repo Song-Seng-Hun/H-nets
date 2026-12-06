@@ -3,6 +3,14 @@ import weakref
 from threading import RLock
 import torch
 
+
+class GraphCaptureError(RuntimeError):
+    """CUDA graph setup/capture failed; native calls/replays are excluded."""
+
+
+class GraphAllocationError(GraphCaptureError):
+    """Graph-owned allocation failed before capture began; native retry is safe."""
+
 def _tree(value,fn):
     if torch.is_tensor(value):return fn(value)
     if isinstance(value,dict):return {k:_tree(v,fn) for k,v in value.items()}
@@ -19,7 +27,13 @@ class _CapturedCall:
     @torch.inference_mode(False)
     @torch.no_grad()
     def __init__(self,fn,args,stream):
-        self.args=_tree(args,lambda v:v.detach().clone());self.graph=torch.cuda.CUDAGraph()
+        try:
+            self.args=_tree(args,lambda v:v.detach().clone())
+        except torch.cuda.OutOfMemoryError as error:
+            raise GraphAllocationError(f'CUDA graph allocation failed before capture: {error}') from error
+        try:self.graph=torch.cuda.CUDAGraph()
+        except torch.cuda.OutOfMemoryError as error:
+            raise GraphAllocationError(f'CUDA graph allocation failed before capture: {error}') from error
         amp=torch.is_autocast_enabled('cuda');dtype=torch.get_autocast_dtype('cuda')
         def call():
             with torch.autocast('cuda',enabled=amp,dtype=dtype,cache_enabled=False):return fn(*self.args)
@@ -27,7 +41,15 @@ class _CapturedCall:
         with torch.cuda.stream(stream):
             for _ in range(3):call()
         torch.cuda.current_stream().wait_stream(stream)
-        with torch.cuda.graph(self.graph,stream=stream):self.output=call()
+        # Warmup above is native execution: its errors must propagate unchanged.
+        # Only this capture boundary is eligible for automatic session recovery.
+        try:
+            # PyTorch graph.__exit__ can raise in capture_end before restoring
+            # its stream. Always restore the caller stream before native retry.
+            with torch.cuda.stream(torch.cuda.current_stream()):
+                with torch.cuda.graph(self.graph,stream=stream):self.output=call()
+        except RuntimeError as error:
+            raise GraphCaptureError(f'CUDA graph capture failed; discard and restart this process before further CUDA work: {error}') from error
     def __call__(self,args):
         def copy(dst,src):
             if torch.is_tensor(src):dst.copy_(src)
@@ -68,7 +90,9 @@ class CenterGraphRunner:
             # a separate persistent cuBLAS workspace per stream in PyTorch.
             with owner._cuda_graph_capture_lock:
                 if owner._cuda_graph_capture_stream is None:
-                    owner._cuda_graph_capture_stream=torch.cuda.Stream(device=next(owner.parameters()).device)
+                    try:owner._cuda_graph_capture_stream=torch.cuda.Stream(device=next(owner.parameters()).device)
+                    except torch.cuda.OutOfMemoryError as error:
+                        raise GraphAllocationError(f'CUDA graph stream allocation failed before capture: {error}') from error
                 self.entries[signature]=_CapturedCall(fn,args,owner._cuda_graph_capture_stream)
         self.replays+=1;return self.entries[signature](args)
     def __call__(self,center,x,state,byte_pos,cum_ratio):

@@ -1,6 +1,12 @@
-# Opt-in native streaming acceleration
+# Native streaming acceleration
 
-Defaults are unchanged. This accelerates the frozen **central** stream, not
+Rolling `MultimodalSession` events automatically use the existing CUDA graph
+runner when the center is in eval, inputs are CUDA, and gradients are disabled.
+The runner is created lazily on the first eligible event. CPU, training,
+grad-enabled, non-rolling and SASH sessions retain native dispatch by default.
+Set `use_cuda_graph=False` to select native execution for a rolling session;
+`use_cuda_graph=True` explicitly requests capture and retains its strict guards.
+This accelerates the frozen **central** stream, not
 vision/audio encoders, outer byte GDN stacks, training, or OS execution.
 
 ## Text
@@ -36,7 +42,7 @@ cache-free modal training/Flow callbacks keep the original path.
 session = MultimodalSession(
     lm, vision_adapter=vision_adapter, action_model=action_model,
     audio_adapter=audio_adapter, platon_fusion=platon_fusion,
-    use_cuda_graph=True, max_graph_entries=32,
+    max_graph_entries=32,  # automatic CUDA eval/no_grad capture for rolling mode
     rolling_window=True, max_center_tokens=256,
 )
 ```
@@ -45,6 +51,51 @@ Supply **all** adapters/fusion on the model's device. `MultimodalSession` is not
 an `nn.Module`; its legacy default components are not moved implicitly.
 All consume methods, including raw text and aligned slots, use one session
 runner. Execute events under `no_grad`/`inference_mode`, with the center in eval.
+An automatically selected runner is bypassed during later training/grad events.
+Explicit `True` continues to reject such events. Use explicit `True` for an
+eligible non-rolling/SASH session when its workload benefits from capture;
+those paths have no automatic performance claim.
+
+Inspect `session.cuda_graph_stats()` for the current epoch: entry/cap counts,
+replays, `native_calls`, and automatic capture failure count/reason/disabled
+status. `native_calls` counts **capacity fallbacks for unseen signatures**; it
+does not count every native dispatch (CPU, gradients, growing attention, etc.).
+The32-entry default remains bounded; the first capacity fallback warns once per
+epoch. Cached shapes still replay, while unseen shapes execute the same native
+math. Variable text router lengths, vision valid counts, and audio lengths can
+cause repeated cold captures and eventually capacity fallback. The measured
+5Hz result covers the fixed32-vision-slot +1-action-token mix, not arbitrary
+variable shapes. Increasing the cap or adding eviction needs separate evidence.
+
+Automatic mode recovers only graph-owned allocation failures **before capture
+begins**: it clears captured entries, records the reason, warns once, disables
+capture for the rest of that epoch, and reruns native math from the unchanged
+event input/state. For this safe allocation class, `session.reset()` clears
+diagnostics and permits capture again; `clear_cuda_graphs()` alone does not.
+Native warmup, native fallback and replay errors propagate. Explicit
+`use_cuda_graph=True` raises allocation/capture errors instead of recovering.
+
+A failure during capture setup/body/end is fatal to this CUDA process: it raises
+with discard/restart guidance, preserves event rollback, records
+`process_restart_required=True`, and blocks further session events and reset.
+Session reset does not heal an invalidated CUDA allocator/RNG/capture state;
+there is no automatic process restart or native-recovery claim for that case.
+PyTorch2.8's [CUDAGraph implementation](https://github.com/pytorch/pytorch/blob/v2.8.0/aten/src/ATen/cuda/CUDAGraph.cpp)
+documents that reset cannot generally repair arbitrary capture failure states.
+
+Use one owner and serialize CUDA capture; prevent unrelated CUDA submissions
+during capture. Prewarm the fixed signatures and maintain a stable memory
+budget before arming latency-critical execution. When these conditions are
+unavailable, choose `use_cuda_graph=False` from process startup. A capture error
+retains its original exception as the cause; a failed native allocation retry
+also propagates and is never reported as a successful event.
+
+`session.graph_runner` starts as `None` in automatic mode and becomes a runtime
+object on the first eligible event; treat it as read-only diagnostics.
+Non-`None` does not prove a particular event used graphs (grad/training or a
+disabled automatic runner can dispatch natively). Sessions contain locks and
+live CUDA graphs; do not pickle/deep-copy them as durable state. Persist model
+`state_dict` and supported application/session data, then create a fresh session.
 
 `rolling_window=False` retains the original hard episode budget. Explicit
 rolling mode drops old attention KV and rebases their RoPE; GDN S, conv tails,
@@ -96,6 +147,9 @@ CPU: `python -I -B -m pytest -q`. The new GPU regression is opt-in:
 set `HNETS_GPU_TEST=1`, leave `CUDA_VISIBLE_DEVICES` visible, and run only
 `tests/test_stream_accel.py::test_cuda_inference_transition_budget_and_owned_state`.
 Other legacy test modules deliberately hide CUDA during collection.
+Run the complete GPU file to cover automatic rolling dispatch, exact output and
+state parity through eviction/RoPE rebasing, old-state ownership, and transitions
+back to gradient/training events: `python -I -B -m pytest -q tests/test_stream_accel.py`.
 
 ## SASH alternative
 
