@@ -372,6 +372,82 @@ class ModelTests(unittest.TestCase):
         self.assertEqual(c1['speed_logits'].shape,(2,1,17))
         self.assertEqual(len(c1['programs']),2)
 
+    def test_s16_parallel_no_gru_preset_multitoken_ste_and_split_head(self):
+        torch.manual_seed(77)
+        pcfg=ActionHNetConfig.parallel(d_center=64,hidden_dim=48,horizon=4)
+        pnet=ActionHNet(pcfg)
+        # Ensure t=0 does not consume the single text commit slot or randomly hold a modifier.
+        with torch.no_grad():
+            pnet.decoder.t0_text_head.bias.fill_(-5.0)
+            pnet.decoder.t0_channel_head.bias.view(63,4)[:,0].fill_(4.0)
+        # 1) Strictly zero GRUCell modules anywhere in the parallel action model.
+        self.assertEqual(sum(1 for m in pnet.modules() if isinstance(m,torch.nn.GRUCell)),0)
+
+        # 2) Multi-token [B, N, D] input with central_mask (Vision-in-context + Brain prefix).
+        multi=torch.randn(2,12,64,requires_grad=True)
+        cmask=torch.ones(2,12,dtype=torch.bool)
+        cmask[1,8:]=False
+        held_lctrl=tuple(i==CHANNELS.index('LCtrl') for i in range(63))
+        states=[
+            ActionState(cursor_uv=(0.25,0.5),held=held_lctrl,owned=held_lctrl,text_ready=True,text_focus=True),
+            ActionState(cursor_uv=(0.75,0.25),text_ready=True,text_focus=True),
+        ]
+        targets=dict(
+            dx=torch.tensor([[MOTION.quantize(16),MOTION.quantize(-8),ZERO,MOTION.quantize(4)],
+                             [ZERO,MOTION.quantize(12),MOTION.quantize(2),ZERO]],dtype=torch.long),
+            dy=torch.tensor([[MOTION.quantize(-8),MOTION.quantize(16),ZERO,MOTION.quantize(-2)],
+                             [ZERO,MOTION.quantize(4),MOTION.quantize(-6),ZERO]],dtype=torch.long),
+            channels=torch.zeros(2,4,63,dtype=torch.long),
+            wheel=torch.zeros(2,4,dtype=torch.long),
+            text=torch.zeros(2,4,dtype=torch.long),
+        )
+        targets['channels'][0,0,CHANNELS.index('LCtrl')]=2
+        targets['channels'][1,1,CHANNELS.index('LMB')]=3
+        res=pnet.compute_action_losses(multi,states,targets,central_mask=cmask)
+        self.assertTrue(torch.isfinite(res['loss']))
+        for k in ('speed','angle','dx','dy','channels','wheel','text','wp'):
+            self.assertIn(k,res['losses'])
+        res['loss'].backward()
+        self.assertIsNotNone(multi.grad)
+        self.assertEqual(multi.grad[1,8:].abs().sum().item(),0.0)
+        self.assertGreater(multi.grad[1,:8].abs().sum().item(),0.0)
+        for attr in ('angle_head','angle_to_speed','speed_head','channel_head','wheel_head','text_head',
+                     't0_angle_head','t0_angle_to_speed','t0_speed_head','t0_channel_head',
+                     't0_wheel_head','t0_text_head','hands_ctx_proj','hands_btn_proj',
+                     't0_hands_btn_proj','local_ch_state','t0_local_ch_state'):
+            g=getattr(pnet.decoder,attr).weight.grad
+            self.assertIsNotNone(g,f'missing grad on {attr}')
+            self.assertGreater(g.abs().sum().item(),0,f'zero grad on {attr}')
+        self.assertGreater(pnet.decoder.token_pool.out_proj.weight.grad.abs().sum().item(),0)
+        self.assertGreater(pnet.decoder.t0_motion_to_btn[0].weight.grad.abs().sum().item(),0)
+        self.assertGreater(pnet.decoder.motion_to_btn[0].weight.grad.abs().sum().item(),0)
+
+        # 3) All-False central_mask row raises explicit ValueError.
+        bad_mask=torch.ones(2,12,dtype=torch.bool)
+        bad_mask[0]=False
+        with self.assertRaises(ValueError):
+            pnet(multi.detach(),states,central_mask=bad_mask)
+
+        # 4) All-padding batch yields exact zero loss and finite gradients.
+        pnet.zero_grad()
+        z=pnet.compute_action_losses(self.center,states,targets,valid_steps=torch.zeros(2,4,dtype=torch.bool))
+        self.assertEqual(z['loss'].item(),0.0)
+        z['loss'].backward()
+
+        # 5) Single-token [B,1,D] & multi-token [B,N,D] eval parity + first_step_only + VirtualExecutor compile.
+        pnet.eval()
+        m_det=multi.detach()
+        a=pnet(m_det,states,central_mask=cmask)
+        b=pnet.generate_action_chunk(m_det,states,commit_prefix=2,prepared_text=['한글','🙂'],central_mask=cmask)
+        for key in ('angle_logits','speed_logits','channel_logits','wheel_logits','text_commit_gate','wp_uv'):
+            self.assertLess((a[key]-b[key]).abs().max().item(),1e-5)
+        st_notext=[ActionState(cursor_uv=(0.3,0.4)),ActionState(cursor_uv=(0.6,0.7))]
+        c1=pnet.generate_action_chunk(m_det,st_notext,commit_prefix=1,first_step_only=True,
+                                      compile_program=True,central_mask=cmask)
+        self.assertEqual(c1['angle_logits'].shape,(2,1,24))
+        self.assertEqual(c1['speed_logits'].shape,(2,1,17))
+        self.assertEqual(len(c1['programs']),2)
+
 
 if __name__=='__main__':
     unittest.main()

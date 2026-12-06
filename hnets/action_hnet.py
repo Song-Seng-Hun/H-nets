@@ -43,6 +43,12 @@ class ActionHNetConfig:
     joint_channel_nll: bool = False
     waypoint_loss_scale: float = 2.0
     polar_n_angles: int = 24
+    # Opt-in S16 GRU-free Haru-style parallel decoder options (all False by default)
+    parallel_decoder: bool = False
+    parallel_layers: int = 2
+    parallel_heads: int = 4
+    ste_motion: bool = False
+    split_t0_head: bool = False
 
     def __post_init__(self):
         if not 4<=self.horizon<=8 or self.step_ms not in (50,100):
@@ -59,6 +65,13 @@ class ActionHNetConfig:
             raise ValueError('loss scales must lie in [0,10]')
         if self.polar_n_angles < 4:
             raise ValueError('polar_n_angles must be >= 4')
+        if self.parallel_layers < 1 or self.parallel_heads < 1:
+            raise ValueError('parallel_layers and parallel_heads must be >= 1')
+        if self.parallel_decoder:
+            if not self.polar_motion:
+                raise ValueError('parallel_decoder requires polar_motion=True')
+            if self.hidden_dim % self.parallel_heads != 0:
+                raise ValueError('hidden_dim must be divisible by parallel_heads')
 
     @classmethod
     def s3(cls, **overrides) -> 'ActionHNetConfig':
@@ -70,6 +83,25 @@ class ActionHNetConfig:
             use_waypoint=True,
             hands_direct=True,
             joint_channel_nll=True,
+        )
+        defaults.update(overrides)
+        return cls(**defaults)
+
+    @classmethod
+    def parallel(cls, **overrides) -> 'ActionHNetConfig':
+        """3-seed validated S16 GRU-free Haru-style parallel preset (Split t0/future head + STE + Multi-token [B,N,D])."""
+        defaults = dict(
+            event_weight=4.0,
+            polar_motion=True,
+            motion_to_button=True,
+            use_waypoint=True,
+            hands_direct=True,
+            joint_channel_nll=True,
+            parallel_decoder=True,
+            parallel_layers=2,
+            parallel_heads=4,
+            ste_motion=True,
+            split_t0_head=True,
         )
         defaults.update(overrides)
         return cls(**defaults)
@@ -353,13 +385,22 @@ class ActionHNet(nn.Module):
         self.cfg=cfg or ActionHNetConfig()
         self.state_encoder=ActionStateEncoder(self.cfg)
         self.central_adapter=ActionCentralAdapter(self.cfg.d_center)
-        self.decoder=ActionTrajectoryDecoder(self.cfg)
+        if self.cfg.parallel_decoder:
+            from hnets.action_parallel import ParallelActionTrajectoryDecoder
+            self.decoder=ParallelActionTrajectoryDecoder(self.cfg)
+        else:
+            self.decoder=ActionTrajectoryDecoder(self.cfg)
 
-    def forward(self, central, states, valid_steps=None, *, decode_steps=None):
-        return self.decoder(central,self.state_encoder(states),states,valid_steps,decode_steps=decode_steps)
+    def forward(self, central, states, valid_steps=None, *, decode_steps=None, central_mask=None):
+        st=self.state_encoder(states)
+        if self.cfg.parallel_decoder:
+            return self.decoder(central,st,states,valid_steps,decode_steps=decode_steps,central_mask=central_mask)
+        if central_mask is not None:
+            raise ValueError('central_mask is supported only with parallel_decoder=True')
+        return self.decoder(central,st,states,valid_steps,decode_steps=decode_steps)
 
-    def compute_action_losses(self, central, states, targets, *, valid_steps=None):
-        out=self(central,states,valid_steps)
+    def compute_action_losses(self, central, states, targets, *, valid_steps=None, central_mask=None):
+        out=self(central,states,valid_steps,central_mask=central_mask)
         mask=out['valid_steps']; b,H=mask.shape
         expected={'dx':(b,H),'dy':(b,H),'channels':(b,H,63),'wheel':(b,H),'text':(b,H)}
         if set(targets)!=set(expected) or any(targets[k].shape!=shape for k,shape in expected.items()):
@@ -428,7 +469,8 @@ class ActionHNet(nn.Module):
 
     @torch.no_grad()
     def generate_action_chunk(self, central, states, *, commit_prefix=None, valid_steps=None,
-                              compile_program=False, prepared_text=None, bindings=None,virtual_executors=None, first_step_only=False):
+                              compile_program=False, prepared_text=None, bindings=None,virtual_executors=None,
+                              first_step_only=False, central_mask=None):
         """Generate the native full horizon by default.
         first_step_only with commit_prefix=1 returns prefix-sized tensors/chunks.
         Text-ready rows use the full rollout to preserve future payload checks.
@@ -439,7 +481,7 @@ class ActionHNet(nn.Module):
         # Prefix-only tensors/chunk are opt-in. Text-ready rows retain the full
         # native rollout so future payload validation cannot be skipped.
         prefix=first_step_only and not any(s.text_ready and s.text_focus and not s.ime_preedit for s in states)
-        out=self(central,states,valid_steps,decode_steps=1 if prefix else None)
+        out=self(central,states,valid_steps,decode_steps=1 if prefix else None,central_mask=central_mask)
         H=out['valid_steps'].size(1)
         k=self.cfg.horizon if commit_prefix is None else commit_prefix
         if type(k) is not int or not 1<=k<=self.cfg.horizon: raise ValueError('invalid commit prefix')
