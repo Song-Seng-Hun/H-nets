@@ -314,6 +314,64 @@ class ModelTests(unittest.TestCase):
         ev=ex.advance(150)
         self.assertTrue(any(e.kind=='down' and e.channel=='LMB' for e in ev))
 
+    def test_s3_opt_in_preset_gradients_rollout_and_strict_compat(self):
+        # 1) Default ActionHNetConfig must remain strictly free of S3 modules.
+        base_keys=set(self.net.state_dict().keys())
+        for forbidden in ('angle_head','speed_head','wp_head','motion_to_btn',
+                          'hands_ctx_proj','hands_btn_proj','local_ch_state'):
+            self.assertFalse(any(forbidden in k for k in base_keys), f'default leaked {forbidden}')
+
+        # 2) S3 preset forward, loss, and gradients across all new heads.
+        torch.manual_seed(42)
+        s3_cfg=ActionHNetConfig.s3(d_center=64,hidden_dim=48,horizon=4)
+        s3=ActionHNet(s3_cfg)
+        held_lctrl=tuple(i==CHANNELS.index('LCtrl') for i in range(63))
+        states=[
+            ActionState(cursor_uv=(0.25,0.5),held=held_lctrl,owned=held_lctrl,text_ready=True,text_focus=True),
+            ActionState(cursor_uv=(0.75,0.25),text_ready=True,text_focus=True),
+        ]
+        targets=dict(
+            dx=torch.tensor([[MOTION.quantize(16),MOTION.quantize(-8),ZERO,MOTION.quantize(4)],
+                             [ZERO,MOTION.quantize(12),MOTION.quantize(2),ZERO]],dtype=torch.long),
+            dy=torch.tensor([[MOTION.quantize(-8),MOTION.quantize(16),ZERO,MOTION.quantize(-2)],
+                             [ZERO,MOTION.quantize(4),MOTION.quantize(-6),ZERO]],dtype=torch.long),
+            channels=torch.zeros(2,4,63,dtype=torch.long),
+            wheel=torch.zeros(2,4,dtype=torch.long),
+            text=torch.zeros(2,4,dtype=torch.long),
+        )
+        targets['channels'][0,0,CHANNELS.index('LCtrl')]=2
+        targets['channels'][1,1,CHANNELS.index('LMB')]=3
+        res=s3.compute_action_losses(self.center,states,targets)
+        self.assertTrue(torch.isfinite(res['loss']))
+        for k in ('speed','angle','dx','dy','channels','wheel','text','wp'):
+            self.assertIn(k,res['losses'])
+        res['loss'].backward()
+        for attr in ('angle_head','angle_to_speed','speed_head','channel_head','wheel_head','text_head',
+                     'hands_ctx_proj','hands_btn_proj','local_ch_state'):
+            g=getattr(s3.decoder,attr).weight.grad
+            self.assertIsNotNone(g,f'missing grad on {attr}')
+            self.assertGreater(g.abs().sum().item(),0,f'zero grad on {attr}')
+        self.assertGreater(s3.decoder.wp_head[0].weight.grad.abs().sum().item(),0)
+        self.assertGreater(s3.decoder.motion_to_btn[0].weight.grad.abs().sum().item(),0)
+
+        # 3) All-padding batch yields exact zero loss and finite gradients.
+        s3.zero_grad()
+        z=s3.compute_action_losses(self.center,states,targets,valid_steps=torch.zeros(2,4,dtype=torch.bool))
+        self.assertEqual(z['loss'].item(),0.0)
+        z['loss'].backward()
+
+        # 4) Shared rollout parity + first_step_only(commit=1) + VirtualExecutor compile.
+        s3.eval()
+        a=s3(self.center,states)
+        b=s3.generate_action_chunk(self.center,states,commit_prefix=2,prepared_text=['한글','🙂'])
+        for key in ('angle_logits','speed_logits','channel_logits','wheel_logits','text_commit_gate','wp_uv'):
+            self.assertLess((a[key]-b[key]).abs().max().item(),1e-5)
+        st_notext=[ActionState(cursor_uv=(0.3,0.4)),ActionState(cursor_uv=(0.6,0.7))]
+        c1=s3.generate_action_chunk(self.center,st_notext,commit_prefix=1,first_step_only=True,compile_program=True)
+        self.assertEqual(c1['angle_logits'].shape,(2,1,24))
+        self.assertEqual(c1['speed_logits'].shape,(2,1,17))
+        self.assertEqual(len(c1['programs']),2)
+
 
 if __name__=='__main__':
     unittest.main()

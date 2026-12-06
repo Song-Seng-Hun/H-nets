@@ -7,6 +7,7 @@ authority. Compile generated proposals with the CPU codec before any executor.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 from typing import Optional, Sequence
 from uuid import uuid4
 import torch
@@ -34,6 +35,14 @@ class ActionHNetConfig:
     channel_loss_scale: float = 1.0
     wheel_loss_scale: float = 1.0
     text_loss_scale: float = 1.0
+    # Opt-in S3 structural improvements (all False by default for strict checkpoint compat)
+    polar_motion: bool = False
+    motion_to_button: bool = False
+    use_waypoint: bool = False
+    hands_direct: bool = False
+    joint_channel_nll: bool = False
+    waypoint_loss_scale: float = 2.0
+    polar_n_angles: int = 24
 
     def __post_init__(self):
         if not 4<=self.horizon<=8 or self.step_ms not in (50,100):
@@ -44,9 +53,26 @@ class ActionHNetConfig:
             raise ValueError('event/keep weights must be bounded in [1,10]')
         if not self.profiles or len(set(self.profiles))!=len(self.profiles):
             raise ValueError('unique profiles required')
-        scales=(self.motion_loss_scale,self.channel_loss_scale,self.wheel_loss_scale,self.text_loss_scale)
+        scales=(self.motion_loss_scale,self.channel_loss_scale,self.wheel_loss_scale,
+                self.text_loss_scale,self.waypoint_loss_scale)
         if any(not 0<=s<=10 for s in scales):
             raise ValueError('loss scales must lie in [0,10]')
+        if self.polar_n_angles < 4:
+            raise ValueError('polar_n_angles must be >= 4')
+
+    @classmethod
+    def s3(cls, **overrides) -> 'ActionHNetConfig':
+        """3-seed validated S3 preset (Polar 24x17 + Motion->Btn + Waypoint + Hands-Direct + Joint Ch NLL)."""
+        defaults = dict(
+            event_weight=4.0,
+            polar_motion=True,
+            motion_to_button=True,
+            use_waypoint=True,
+            hands_direct=True,
+            joint_channel_nll=True,
+        )
+        defaults.update(overrides)
+        return cls(**defaults)
 
 
 class ActionStateEncoder(nn.Module):
@@ -122,27 +148,62 @@ class ActionCentralAdapter(nn.Module):
 
 
 class ActionTrajectoryDecoder(nn.Module):
-    """Small recurrent expansion of ONE central chunk, with parallel field heads.
+    """Small recurrent expansion of ONE central chunk, with parallel or S3 causal heads.
 
     Recurrent feedback uses detached decoded predictions in both train and eval.
     There is no teacher forcing of future cursor or future observed held state.
     This is not a trained policy; returned motion/state estimates are predictions.
     """
+    SPEED_VALUES = (0.0, 1.0, 2.0, 3.0, 4.0, 6.0, 8.0, 12.0, 16.0,
+                    24.0, 32.0, 48.0, 64.0, 96.0, 128.0, 192.0, 256.0)
+
     def __init__(self, cfg: ActionHNetConfig):
         super().__init__()
         self.cfg=cfg
         d,h=cfg.d_center,cfg.hidden_dim
         self.condition=nn.Linear(2*d,h)
-        self.feedback=nn.Linear(131,h)
+        if cfg.use_waypoint:
+            self.wp_head=nn.Sequential(nn.Linear(h,max(h//2,1)),nn.SiLU(),nn.Linear(max(h//2,1),2))
+            self.feedback=nn.Linear(136,h)
+        else:
+            self.feedback=nn.Linear(131,h)
         self.step_embedding=nn.Embedding(cfg.horizon,h)
         self.cell=nn.GRUCell(h,h)
         self.norm=RMSNorm(h)
-        self.dx_head=nn.Linear(h,33)
-        self.dy_head=nn.Linear(h,33)
+        if cfg.polar_motion:
+            self.angle_head=nn.Linear(h,cfg.polar_n_angles)
+            self.angle_to_speed=nn.Linear(cfg.polar_n_angles,h,bias=False)
+            self.speed_head=nn.Linear(h,len(self.SPEED_VALUES))
+            self.register_buffer('speed_values',torch.tensor(self.SPEED_VALUES,dtype=torch.float32))
+            angles=torch.arange(cfg.polar_n_angles,dtype=torch.float32)*(2.0*math.pi/cfg.polar_n_angles)
+            self.register_buffer('cos_bins',torch.cos(angles))
+            self.register_buffer('sin_bins',torch.sin(angles))
+        else:
+            self.dx_head=nn.Linear(h,33)
+            self.dy_head=nn.Linear(h,33)
+        if cfg.motion_to_button:
+            self.motion_to_btn=nn.Sequential(nn.Linear(6,h),nn.SiLU(),nn.Linear(h,h))
+        if cfg.hands_direct:
+            self.hands_ctx_proj=nn.Linear(126,h,bias=False)
+            self.hands_btn_proj=nn.Linear(126,h,bias=False)
+            self.local_ch_state=nn.Linear(2,4)
         self.channel_head=nn.Linear(h,63*4)
         self.wheel_head=nn.Linear(h,3)
         self.text_head=nn.Linear(h,1)
         self.register_buffer('motion_values',torch.tensor(MOTION.values,dtype=torch.float32))
+
+    def _quantize_to_motion_id(self, val: torch.Tensor) -> torch.Tensor:
+        return (val.unsqueeze(-1)-self.motion_values).abs().argmin(dim=-1)
+
+    def dxdy_to_polar_targets(self, dx_ids: torch.Tensor, dy_ids: torch.Tensor):
+        vx=self.motion_values[dx_ids.long()]
+        vy=self.motion_values[dy_ids.long()]
+        mag=torch.hypot(vx,vy)
+        speed_id=(mag.unsqueeze(-1)-self.speed_values).abs().argmin(dim=-1)
+        theta=torch.atan2(vy,vx)
+        step=2.0*math.pi/self.cfg.polar_n_angles
+        angle_id=torch.round(theta/step).long()%self.cfg.polar_n_angles
+        return speed_id,angle_id
 
     def forward(self, central, state_token, states, valid_steps=None, *, decode_steps=None):
         b=central.size(0); cfg=self.cfg; H=cfg.horizon
@@ -165,18 +226,62 @@ class ActionTrajectoryDecoder(nn.Module):
         uv_valid=torch.tensor([s.cursor_position_valid for s in states],device=dev,dtype=torch.bool)
         ready=torch.tensor([s.text_ready and s.text_focus and not s.ime_preedit for s in states],device=dev,dtype=torch.bool)
         last=torch.tensor([s.last_executed for s in states],device=dev,dtype=dtype)
-        context=torch.tanh(self.condition(torch.cat([central[:,0],state_token[:,0]],-1)))
+        raw_ctx=self.condition(torch.cat([central[:,0],state_token[:,0]],-1))
+        if cfg.hands_direct:
+            init_hands=torch.cat([held.to(dtype),pending.to(dtype)],-1)
+            scale0=init_hands.sum(-1,keepdim=True).clamp_min(1.0).rsqrt()
+            raw_ctx=raw_ctx+self.hands_ctx_proj(init_hands*scale0)
+        context=torch.tanh(raw_ctx)
+        wp_uv=None
+        if cfg.use_waypoint:
+            wp_uv=(uv+torch.tanh(self.wp_head(context))).clamp(0.0,1.0)
         hidden=context
-        outputs={k:[] for k in ('dx_logits','dy_logits','channel_logits','wheel_logits','text_commit_gate',
-            'commands','dx_ids','dy_ids','wheel','text_selected','motion','cursor_before','cursor_after','feasible','text_feasible')}
+        motion_keys=('angle_logits','speed_logits') if cfg.polar_motion else ('dx_logits','dy_logits')
+        out_keys=motion_keys+('channel_logits','wheel_logits','text_commit_gate',
+            'commands','dx_ids','dy_ids','wheel','text_selected','motion','cursor_before','cursor_after','feasible','text_feasible')
+        outputs={k:[] for k in out_keys}
+        ordinary=[i for i in range(63) if i not in MODIFIERS]
         for t in range(H):
             active=valid_steps[:,t]
-            features=torch.cat([uv,held.to(dtype),pending.to(dtype),last/last.new_tensor([256.,256.,1.])],-1)
+            if cfg.use_waypoint:
+                err=wp_uv-uv
+                dist=err.norm(dim=-1,keepdim=True)
+                features=torch.cat([uv,held.to(dtype),pending.to(dtype),
+                                    last/last.new_tensor([256.,256.,1.]),wp_uv,err,dist],-1)
+            else:
+                features=torch.cat([uv,held.to(dtype),pending.to(dtype),last/last.new_tensor([256.,256.,1.])],-1)
             inp=self.feedback(features)+context+self.step_embedding.weight[t]
             hidden=self.cell(inp,hidden)
             h=self.norm(hidden)
-            dx,dy=self.dx_head(h),self.dy_head(h)
-            channels=self.channel_head(h).view(b,63,4)
+            if cfg.polar_motion:
+                m0=self.angle_head(h)
+                ang_p=F.softmax(m0,dim=-1)
+                m1=self.speed_head(h+self.angle_to_speed(ang_p))
+                spd_p=F.softmax(m1,dim=-1)
+                if cfg.motion_to_button:
+                    exp_r=(spd_p*self.speed_values.to(dtype)).sum(-1)
+                    exp_cos=(ang_p*self.cos_bins.to(dtype)).sum(-1)
+                    exp_sin=(ang_p*self.sin_bins.to(dtype)).sum(-1)
+                    exp_motion=torch.stack([exp_r*exp_cos,exp_r*exp_sin],-1)
+            else:
+                m0,m1=self.dx_head(h),self.dy_head(h)
+                if cfg.motion_to_button:
+                    exp_dx=(F.softmax(m0,dim=-1)*self.motion_values.to(dtype)).sum(-1)
+                    exp_dy=(F.softmax(m1,dim=-1)*self.motion_values.to(dtype)).sum(-1)
+                    exp_motion=torch.stack([exp_dx,exp_dy],-1)
+            h_btn=h
+            if cfg.motion_to_button:
+                landed_uv=torch.where(uv_valid.unsqueeze(-1),(uv+exp_motion/geom).clamp(0.0,1.0),uv)
+                m_feat=torch.cat([exp_motion/256.0,uv,landed_uv],-1)
+                h_btn=h_btn+self.motion_to_btn(m_feat)
+            if cfg.hands_direct:
+                cur_hands=torch.cat([held.to(dtype),pending.to(dtype)],-1)
+                scale_h=cur_hands.sum(-1,keepdim=True).clamp_min(1.0).rsqrt()
+                h_btn=h_btn+self.hands_btn_proj(cur_hands*scale_h)
+            channels=self.channel_head(h_btn).view(b,63,4)
+            if cfg.hands_direct:
+                ch_local=torch.stack([held.to(dtype),pending.to(dtype)],-1)
+                channels=channels+self.local_ch_state(ch_local)
             feasible=torch.ones(b,63,4,device=dev,dtype=torch.bool)
             feasible[:,:,3]=~held & ~pending
             feasible[:,:,1]=~pending
@@ -187,7 +292,6 @@ class ActionTrajectoryDecoder(nn.Module):
             # modifier taps stay trainable; resolve multi-tap chords only at decode.
             with torch.no_grad():
                 choice=channels.argmax(-1)
-                ordinary=[i for i in range(63) if i not in MODIFIERS]
                 ordinary_tap=(choice[:,ordinary]==3).any(-1)
                 modifier_taps=choice[:,MODIFIERS]==3
                 first=modifier_taps.long().argmax(-1)
@@ -195,15 +299,25 @@ class ActionTrajectoryDecoder(nn.Module):
                 decode_feasible=feasible.clone()
                 decode_feasible[:,MODIFIERS,3] &= allow | (~modifier_taps.any(-1,keepdim=True) & ~ordinary_tap.unsqueeze(-1))
                 decode_channels=channels.masked_fill(~decode_feasible,-1e4)
-            wheel=self.wheel_head(h)
+            wheel=self.wheel_head(h_btn)
             text_ok=ready & ~held[:,MODIFIERS].any(-1)
-            text=self.text_head(h).squeeze(-1).masked_fill(~text_ok,-1e4)
+            text=self.text_head(h_btn).squeeze(-1).masked_fill(~text_ok,-1e4)
             with torch.no_grad():
                 text_choice=(text>0)&active
                 ready=ready & ~text_choice
                 cmd=decode_channels.argmax(-1)
                 cmd=torch.where((active & ~text_choice).unsqueeze(-1),cmd,torch.zeros_like(cmd))
-                xi=dx.argmax(-1); yi=dy.argmax(-1); wi=wheel.argmax(-1)-1
+                if cfg.polar_motion:
+                    ai=m0.argmax(-1); si=m1.argmax(-1)
+                    r=self.speed_values[si]
+                    zero_m=(si==0)
+                    dx_pred=torch.where(zero_m,torch.zeros_like(r),r*self.cos_bins[ai])
+                    dy_pred=torch.where(zero_m,torch.zeros_like(r),r*self.sin_bins[ai])
+                    xi=self._quantize_to_motion_id(dx_pred)
+                    yi=self._quantize_to_motion_id(dy_pred)
+                else:
+                    xi=m0.argmax(-1); yi=m1.argmax(-1)
+                wi=wheel.argmax(-1)-1
                 xi=torch.where(active & ~text_choice,xi,torch.full_like(xi,ZERO))
                 yi=torch.where(active & ~text_choice,yi,torch.full_like(yi,ZERO))
                 wi=torch.where(active & ~text_choice,wi,torch.zeros_like(wi))
@@ -223,14 +337,15 @@ class ActionTrajectoryDecoder(nn.Module):
                 pending=torch.zeros_like(pending)
                 applied=torch.where(uv_valid.unsqueeze(-1),(uv-before)*geom,motion)
                 last=torch.where(active.unsqueeze(-1),torch.cat([applied,wi.unsqueeze(-1).to(dtype)],-1),last)
-            values=(dx,dy,channels,wheel,text,cmd,xi,yi,wi,text_choice,motion,before,uv.clone(),feasible,text_ok)
+            values=(m0,m1,channels,wheel,text,cmd,xi,yi,wi,text_choice,motion,before,uv.clone(),feasible,text_ok)
             for k,value in zip(outputs,values): outputs[k].append(value)
         result={k:torch.stack(v,dim=1) for k,v in outputs.items()}
+        if cfg.use_waypoint:
+            result['wp_uv']=wp_uv
         result['valid_steps']=valid_steps
         result['cursor_kind']='predicted'
         result['cursor_position_valid']=uv_valid
         return result
-
 
 class ActionHNet(nn.Module):
     def __init__(self, cfg: Optional[ActionHNetConfig]=None):
@@ -257,9 +372,25 @@ class ActionHNet(nn.Module):
         losses={}
         # Targets that cannot occur in the predicted context are explicitly masked.
         physical=mask & ~(targets['text'].bool())
-        for k in ('dx','dy'):
-            ce=F.cross_entropy(out[k+'_logits'].reshape(-1,33),targets[k].long().reshape(-1),reduction='none').view(b,H)
-            losses[k]=(ce*physical).sum()/physical.sum().clamp_min(1)
+        if self.cfg.polar_motion:
+            speed_t,angle_t=self.decoder.dxdy_to_polar_targets(targets['dx'],targets['dy'])
+            n_spd=len(self.decoder.SPEED_VALUES)
+            ce_spd=F.cross_entropy(out['speed_logits'].reshape(-1,n_spd),speed_t.reshape(-1),reduction='none').view(b,H)
+            losses['speed']=(ce_spd*physical).sum()/physical.sum().clamp_min(1)
+            moving=physical & (speed_t>0)
+            n_ang=self.cfg.polar_n_angles
+            log_p=F.log_softmax(out['angle_logits'],dim=-1)
+            ce_ang=-(0.80*log_p.gather(-1,angle_t.unsqueeze(-1)).squeeze(-1)
+                     +0.10*log_p.gather(-1,((angle_t-1)%n_ang).unsqueeze(-1)).squeeze(-1)
+                     +0.10*log_p.gather(-1,((angle_t+1)%n_ang).unsqueeze(-1)).squeeze(-1))
+            losses['angle']=(ce_ang*moving).sum()/moving.sum().clamp_min(1)
+            # Keep dx/dy keys as aliases for downstream logging compatibility.
+            losses['dx']=losses['speed']
+            losses['dy']=losses['angle']
+        else:
+            for k in ('dx','dy'):
+                ce=F.cross_entropy(out[k+'_logits'].reshape(-1,33),targets[k].long().reshape(-1),reduction='none').view(b,H)
+                losses[k]=(ce*physical).sum()/physical.sum().clamp_min(1)
         labels=targets['channels'].long()
         feasible=out['feasible'].gather(-1,labels.unsqueeze(-1)).squeeze(-1)
         supported=torch.tensor([s.supported for s in states],device=central.device)
@@ -267,8 +398,11 @@ class ActionHNet(nn.Module):
         ce=F.cross_entropy(out['channel_logits'].reshape(-1,4),labels.reshape(-1),reduction='none').view(b,H,63)
         weight=torch.where(labels==0,self.cfg.keep_weight,self.cfg.event_weight)*cm
         per_channel=(ce*weight).sum((0,1))/weight.sum((0,1)).clamp_min(1)
-        active_channels=cm.any(0).any(0)
-        losses['channels']=(per_channel*active_channels).sum()/active_channels.sum().clamp_min(1)
+        if self.cfg.joint_channel_nll:
+            losses['channels']=per_channel.sum()
+        else:
+            active_channels=cm.any(0).any(0)
+            losses['channels']=(per_channel*active_channels).sum()/active_channels.sum().clamp_min(1)
         ce=F.cross_entropy(out['wheel_logits'].reshape(-1,3),(targets['wheel'].long()+1).reshape(-1),reduction='none').view(b,H)
         losses['wheel']=(ce*physical).sum()/physical.sum().clamp_min(1)
         tm=mask & out['text_feasible']
@@ -276,6 +410,19 @@ class ActionHNet(nn.Module):
         losses['text']=(ce*tm).sum()/tm.sum().clamp_min(1)
         total=self.cfg.motion_loss_scale*(losses['dx']+losses['dy'])/2
         total=total+self.cfg.channel_loss_scale*losses['channels']+self.cfg.wheel_loss_scale*losses['wheel']+self.cfg.text_loss_scale*losses['text']
+        if self.cfg.use_waypoint:
+            wp_valid=physical.any(-1) & out['cursor_position_valid']
+            with torch.no_grad():
+                start_uv=torch.tensor([s.cursor_uv if s.cursor_position_valid else (0.,0.) for s in states],
+                                      device=central.device,dtype=central.dtype)
+                geom=torch.tensor([(s.width-1,s.height-1) for s in states],device=central.device,dtype=central.dtype)
+                mv=self.decoder.motion_values.to(central.dtype)
+                gt_dx=mv[targets['dx'].long()]*physical.to(central.dtype)
+                gt_dy=mv[targets['dy'].long()]*physical.to(central.dtype)
+                gt_end_uv=(start_uv+torch.stack([gt_dx.sum(-1),gt_dy.sum(-1)],-1)/geom).clamp(0.0,1.0)
+            wp_err=F.smooth_l1_loss(out['wp_uv'],gt_end_uv,beta=0.05,reduction='none').mean(-1)
+            losses['wp']=(wp_err*wp_valid).sum()/wp_valid.sum().clamp_min(1)
+            total=total+self.cfg.waypoint_loss_scale*losses['wp']
         masked_infeasible=(physical.unsqueeze(-1)&supported.unsqueeze(1)&~feasible).sum()
         return dict(out,loss=total,losses=losses,masked_infeasible_targets=masked_infeasible)
 
