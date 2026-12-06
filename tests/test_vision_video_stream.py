@@ -8,6 +8,18 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import pytest
 import torch
 
+def test_tpatch4_video_uses_latest_four_and_replicates_startup():
+    from hnets.vision_hit import VisionHiTEncoder,VisionHiTConfig
+    torch.set_num_threads(2)
+    model=VisionHiTEncoder(VisionHiTConfig(img_size=64,t_patch=4,d_lv1=32,d_lv2=64,d_lv3=64,heads_lv1=4,heads_lv2=4,heads_lv3=4,window_size=2,num_slots=4,n_registers=2)).eval()
+    seen=[]
+    hook=model.patch_embed.proj.register_forward_pre_hook(lambda m,a:seen.append(a[0][0,0,:,0,0].tolist()))
+    video=torch.arange(6,dtype=torch.float32).view(1,1,6,1,1).expand(1,3,6,64,64)
+    with torch.no_grad():packets,state,_=model.encode_video(video)
+    hook.remove()
+    assert seen==[[0,0,0,0],[0,0,0,1],[0,0,1,2],[0,1,2,3],[1,2,3,4],[2,3,4,5]]
+    assert len(packets)==6 and state.prev_frame.shape==(1,3,4,64,64)
+
 from hnets.vision_hit import VisionHiTConfig, VisionHiTEncoder, VisionStreamState
 
 

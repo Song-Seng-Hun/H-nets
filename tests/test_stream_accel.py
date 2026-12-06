@@ -400,3 +400,31 @@ def test_module_graph_policy_safe_allocation_budget_and_lifecycle(monkeypatch):
         monkeypatch.undo();m.clear_cuda_graphs();m._run_stream_graph('healthy',fn,(x,))
         clone=copy.deepcopy(m);assert clone.cuda_graph_stats()['entries']==0
         m.to('cuda');assert m.cuda_graph_stats()['entries']==0
+
+
+@pytest.mark.skipif(os.environ.get('HNETS_GPU_TEST')!='1',reason='explicit GPU regression; CPU suite never allocates CUDA')
+@pytest.mark.parametrize('tpatch',[1,4])
+def test_temporal_still_clip_carry_delta_and_graph_parity(tpatch):
+    """Temporal normalization must preserve still/clip and native/graph state semantics."""
+    from dataclasses import asdict
+    from hnets.vision_hit import VisionHiTEncoder,VisionHiTConfig
+    vision=VisionHiTEncoder(VisionHiTConfig(img_size=64,t_patch=tpatch,d_lv1=32,d_lv2=64,d_lv3=64,heads_lv1=4,heads_lv2=4,heads_lv3=4,window_size=2,num_slots=4,n_registers=2)).cuda().eval()
+    av=bv=None
+    with torch.no_grad(),torch.autocast('cuda',dtype=torch.float16):
+        still=torch.randn(1,3,64,64,device='cuda');clip=still.unsqueeze(2).expand(-1,-1,tpatch,-1,-1)
+        assert torch.equal(vision(still).tokens,vision(clip).tokens)
+        for i,image in enumerate((still,torch.randn_like(clip),still,clip)):
+            a,av=vision.encode_stream_step(image,av,frame_id=i)
+            b,bv=vision.encode_stream_step(image,bv,frame_id=i,use_cuda_graph=False)
+            assert_exact_tree(asdict(a),asdict(b));assert_exact_tree(asdict(av),asdict(bv))
+        a,av=vision.encode_stream_step(clip,av,frame_delta_tau=.01)
+        b,bv=vision.encode_stream_step(clip,bv,frame_delta_tau=.01,use_cuda_graph=False)
+        assert av.skipped_windows==av.total_windows
+        changed=clip.clone();changed[...,:32,:32]+=1
+        a,av=vision.encode_stream_step(changed,av,window_delta_tau=.01)
+        b,bv=vision.encode_stream_step(changed,bv,window_delta_tau=.01,use_cuda_graph=False)
+        assert_exact_tree(asdict(a),asdict(b));assert_exact_tree(asdict(av),asdict(bv))
+        assert av.skipped_windows>0
+        vision.clear_cuda_graphs()
+        a,av=vision.encode_stream_step(still,None);b,bv=vision.encode_stream_step(still,None,use_cuda_graph=False)
+        assert_exact_tree(asdict(a),asdict(b));assert_exact_tree(asdict(av),asdict(bv))

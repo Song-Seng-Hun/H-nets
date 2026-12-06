@@ -217,7 +217,7 @@ class PatchEmbed3D(nn.Module):
 
     def forward(self, x: torch.Tensor) -> Tuple[torch.Tensor, Tuple[int, int, int]]:
         if x.ndim == 4:
-            x = x.unsqueeze(2)  # [B, C, 1, H, W]
+            x = x.unsqueeze(2).expand(-1,-1,self.t_patch,-1,-1)
         if x.ndim != 5:
             raise ValueError(f"Expected 4D or 5D image/video tensor, got shape {tuple(x.shape)}")
         feat = self.proj(x)  # [B, D, T', H', W']
@@ -999,7 +999,7 @@ class VisionHiTEncoder(StreamingGraphMixin,nn.Module):
         return pkt, cache
 
     def _stream_frame_tensors(self,frame,prev_h1,prev_queries,prev_centers,active_win_mask,carry_alpha):
-        B,_,H,W=frame.shape
+        B=frame.size(0);H,W=frame.shape[-2:]
         Hp,Wp=H//self.cfg.patch_size,W//self.cfg.patch_size
         tokens,(Tp,_,_)=self.patch_embed(frame)
         if Tp!=1:raise ValueError(f"encode_stream_step expects T'=1, got T'={Tp}")
@@ -1046,19 +1046,19 @@ class VisionHiTEncoder(StreamingGraphMixin,nn.Module):
         frame_delta_tau / window_delta_tau compare mean L1 pixel change against state.prev_frame.
         """
         self._check_stream_graph()
-        if image.ndim == 5 and image.size(2) == 1:
-            frame = image.squeeze(2)
+        if image.ndim == 5 and image.size(2) == self.cfg.t_patch:
+            frame = image.squeeze(2) if self.cfg.t_patch==1 else image
         elif image.ndim == 4:
-            frame = image
+            frame = image if self.cfg.t_patch==1 else image.unsqueeze(2).expand(-1,-1,self.cfg.t_patch,-1,-1)
         else:
-            raise ValueError(f"encode_stream_step expects [B,C,H,W] or [B,C,1,H,W], got {tuple(image.shape)}")
+            raise ValueError(f"encode_stream_step expects [B,C,H,W] or exactly {self.cfg.t_patch} temporal frames, got {tuple(image.shape)}")
         for name, val in (("frame_delta_tau", frame_delta_tau), ("window_delta_tau", window_delta_tau)):
             if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val) or val < 0.0:
                 raise ValueError(f"{name} must be finite and non-negative")
         if isinstance(carry_alpha, bool) or not isinstance(carry_alpha, (int, float)) or not math.isfinite(carry_alpha) or not (0.0 <= carry_alpha <= 1.0):
             raise ValueError("carry_alpha must be finite in [0, 1]")
 
-        B, C, H, W = frame.shape
+        B,C=frame.shape[:2];H,W=frame.shape[-2:]
         if C != self.cfg.in_chans or (H, W) != self.cfg.img_hw:
             raise ValueError(f"Expected frame channels={self.cfg.in_chans} and hw={self.cfg.img_hw}, got {(C, H, W)}")
         Hp, Wp = H // self.cfg.patch_size, W // self.cfg.patch_size
@@ -1079,6 +1079,7 @@ class VisionHiTEncoder(StreamingGraphMixin,nn.Module):
         skipped_wins = 0
         if state is not None and (frame_delta_tau > 0.0 or window_delta_tau > 0.0):
             diff = (frame.float() - state.prev_frame.float()).abs().mean(dim=1)  # [B, H, W]
+            if diff.ndim==4:diff=diff.mean(dim=1)
             if frame_delta_tau > 0.0 and bool((diff.mean(dim=(1, 2)) < frame_delta_tau).all()):
                 reused_pkt = replace(
                     state.prev_packet,
@@ -1162,8 +1163,13 @@ class VisionHiTEncoder(StreamingGraphMixin,nn.Module):
         T = video.size(2)
         for t in range(T):
             ts = float(start_frame_id + t) / float(fps)
+            current=video[:,:,t]
+            if self.cfg.t_patch>1:
+                current=video[:,:,max(0,t-self.cfg.t_patch+1):t+1]
+                if current.size(2)<self.cfg.t_patch:
+                    current=torch.cat([current[:,:,:1].expand(-1,-1,self.cfg.t_patch-current.size(2),-1,-1),current],dim=2)
             pkt, cur_state = self.encode_stream_step(
-                video[:, :, t],
+                current,
                 cur_state,
                 carry_alpha=carry_alpha,
                 frame_delta_tau=frame_delta_tau,

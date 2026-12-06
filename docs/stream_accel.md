@@ -219,3 +219,22 @@ back to gradient/training events: `python -I -B -m pytest -q tests/test_stream_a
 For host-promoted Upper thoughts plus a Lower event window, see [SASH memory](sash_memory.md).
 SASH and `rolling_window=True` are mutually exclusive. KV layout changes/restores clear
 session graphs; real GPU SASH capture/VRAM has not been verified by the CPU suite.
+
+
+## Temporal VisionHiT clips
+
+`VisionHiTConfig(t_patch=4)` consumes `[B,3,4,H,W]` clips in chronological
+order. A still `[B,3,H,W]` repeats across all four temporal positions. A stream
+step requires exactly `t_patch` frames; the spatial patch/slot count stays the
+same as one temporal patch. `encode_video` builds causal recent-four clips and
+replicates the earliest frame during startup. The default `t_patch=1` retains
+its original input/state shapes and state_dict keys. Changing t_patch changes
+the Conv3d kernel shape, so a t_patch1 vision checkpoint cannot load as t_patch4.
+
+Streaming carry stores the complete previous clip. Delta comparisons average
+channel and temporal differences, including changes before the newest frame.
+Full/window skips, reset, explicit `False`, and automatic `None` keep the same
+native/graph output and state contract. CUDA graphs remain lazy runtime caches:
+prewarm each fixed shape/signature with a serialized sole GPU owner before a
+latency-critical loop. Keep the existing bounded cache and capture-failure rules
+above. Persist model weights, not graph runtime objects.
