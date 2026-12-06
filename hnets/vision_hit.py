@@ -10,7 +10,6 @@ and the Prefix -> Append central connection contract (`Multimodal_v2 §9`, R11):
               -> Lv3 bidirectional Full Attn (+ optional elem gate)
               -> VisionPacket -> CentralPrefixAdapter -> CentralHybridLM
 
-Leaves `hnets/model.py` untouched so active training runs are never disturbed.
 """
 
 from __future__ import annotations
@@ -23,6 +22,7 @@ from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple, Union
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from hnets.stream_accel import StreamingGraphMixin
 
 from hnets.model import (
     CentralHybridLM,
@@ -773,7 +773,7 @@ def order_vision_packet(
     return replace(packet, tokens=tokens, valid=valid, slot_coords=slot_coords, attn_weights=attn)
 
 
-class VisionHiTEncoder(nn.Module):
+class VisionHiTEncoder(StreamingGraphMixin,nn.Module):
     """HiT v0.1 fixed-budget encoder: 256x256 RGB -> VisionPacket(K=32, d=1024)."""
 
     def __init__(self, cfg: VisionHiTConfig):
@@ -998,6 +998,34 @@ class VisionHiTEncoder(nn.Module):
         )
         return pkt, cache
 
+    def _stream_frame_tensors(self,frame,prev_h1,prev_queries,prev_centers,active_win_mask,carry_alpha):
+        B,_,H,W=frame.shape
+        Hp,Wp=H//self.cfg.patch_size,W//self.cfg.patch_size
+        tokens,(Tp,_,_)=self.patch_embed(frame)
+        if Tp!=1:raise ValueError(f"encode_stream_step expects T'=1, got T'={Tp}")
+        pos1=make_2d_sincos_pos_embed(Hp,Wp,self.cfg.d_lv1,tokens.device,tokens.dtype)
+        t_in=tokens+pos1
+        if active_win_mask is not None:
+            h1=self.lv1_stage.forward_masked(t_in,(Hp,Wp),prev_h1,active_win_mask)
+        else:h1=self.lv1_stage(t_in,(Hp,Wp))
+        next_q=next_c=None
+        if self.grouper is None:
+            h2,H2,W2=self._downsample_lv1(h1,Hp,Wp)
+            pos2=make_2d_sincos_pos_embed(H2,W2,self.cfg.d_lv2,h2.device,h2.dtype)
+            h2=self.lv2_stage(h2+pos2,(H2,W2))
+            coords2=make_grid_coords(H2,W2,h2.device,h2.dtype).expand(B,-1,-1)
+            slots,slot_coords,attn_weights=self.resampler(h2,coords2)
+        else:
+            coords=make_grid_coords(Hp,Wp,h1.device,h1.dtype).expand(B,-1,-1)
+            slots,slot_coords,assignment,_,_,next_q,next_c=self.grouper.forward_with_state(
+                h1,coords,prev_queries=prev_queries,prev_centers=prev_centers,carry_alpha=carry_alpha)
+            attn_weights=assignment/assignment.sum(-1,keepdim=True).clamp_min(1e-6)
+        if self.lv3_registers is not None:
+            regs=self.lv3_registers.expand(B,-1,-1).to(slots.dtype)
+            lv3_out=self.lv3_block(torch.cat([regs,slots],dim=1))[:,self.cfg.n_registers:]
+        else:lv3_out=self.lv3_block(slots)
+        return self.out_norm(lv3_out),slot_coords,attn_weights,h1,next_q,next_c
+
     def encode_stream_step(
         self,
         image: torch.Tensor,
@@ -1010,12 +1038,14 @@ class VisionHiTEncoder(nn.Module):
         capture_time: float = 0.0,
         available_at: float = 0.0,
         source_id: str = "screen",
+        use_cuda_graph: Optional[bool] = None,
     ) -> Tuple[VisionPacket, VisionStreamState]:
         """Encode one video frame with temporal slot carry-over and optional delta skip.
 
         Passing state=None matches forward() bit-for-bit on frame 0.
         frame_delta_tau / window_delta_tau compare mean L1 pixel change against state.prev_frame.
         """
+        self._check_stream_graph()
         if image.ndim == 5 and image.size(2) == 1:
             frame = image.squeeze(2)
         elif image.ndim == 4:
@@ -1074,43 +1104,12 @@ class VisionHiTEncoder(nn.Module):
                 active_win_mask = win_delta >= window_delta_tau
                 skipped_wins = int((~active_win_mask).sum().item())
 
-        # 2. PatchEmbed + WindowVisionStage (masked on changed windows when delta skip active)
-        tokens, (Tp, _, _) = self.patch_embed(frame)
-        if Tp != 1:
-            raise ValueError(f"encode_stream_step expects T'=1, got T'={Tp}")
-        pos1 = make_2d_sincos_pos_embed(Hp, Wp, self.cfg.d_lv1, tokens.device, tokens.dtype)
-        t_in = tokens + pos1
-        if active_win_mask is not None and state is not None:
-            h1 = self.lv1_stage.forward_masked(t_in, (Hp, Wp), state.prev_h1, active_win_mask)
-        else:
-            h1 = self.lv1_stage(t_in, (Hp, Wp))
-
-        # 3. Grouping with optional temporal slot seed carry-over
-        next_q = next_c = None
-        if self.grouper is None:
-            h2, H2, W2 = self._downsample_lv1(h1, Hp, Wp)
-            pos2 = make_2d_sincos_pos_embed(H2, W2, self.cfg.d_lv2, h2.device, h2.dtype)
-            h2 = self.lv2_stage(h2 + pos2, (H2, W2))
-            coords2 = make_grid_coords(H2, W2, h2.device, h2.dtype).expand(B, -1, -1)
-            slots, slot_coords, attn_weights = self.resampler(h2, coords2)
-        else:
-            coords = make_grid_coords(Hp, Wp, h1.device, h1.dtype).expand(B, -1, -1)
-            slots, slot_coords, assignment, _, _, next_q, next_c = self.grouper.forward_with_state(
-                h1,
-                coords,
-                prev_queries=None if state is None else state.slot_queries,
-                prev_centers=None if state is None else state.slot_centers,
-                carry_alpha=carry_alpha,
-            )
-            attn_weights = assignment / assignment.sum(-1, keepdim=True).clamp_min(1e-6)
-
-        if self.lv3_registers is not None:
-            regs = self.lv3_registers.expand(B, -1, -1).to(slots.dtype)
-            lv3_out = self.lv3_block(torch.cat([regs, slots], dim=1))[:, self.cfg.n_registers :]
-        else:
-            lv3_out = self.lv3_block(slots)
-
-        out_tokens = self.out_norm(lv3_out)
+        args=(frame,None if active_win_mask is None else state.prev_h1,
+              None if state is None else state.slot_queries,None if state is None else state.slot_centers,
+              active_win_mask,carry_alpha)
+        # Changed-window compaction remains native; fixed full-frame math is captured.
+        mode=False if active_win_mask is not None else use_cuda_graph
+        out_tokens,slot_coords,attn_weights,h1,next_q,next_c=self._run_stream_graph('vision_frame',self._stream_frame_tensors,args,mode)
         valid = torch.ones((B, self.cfg.num_slots), device=out_tokens.device, dtype=torch.bool)
         pkt = VisionPacket(
             tokens=out_tokens,

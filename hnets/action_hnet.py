@@ -15,6 +15,7 @@ from torch import nn
 from torch.nn import functional as F
 
 from hnets.model import RMSNorm, _stream_center
+from hnets.stream_accel import StreamingGraphMixin
 from hnets.action_codec import (
     ActionState, ActionStep, ActionChunk, VirtualExecutor, MOTION, ZERO,
     MODIFIERS, PROFILE, KINDS,
@@ -127,7 +128,7 @@ class ActionStateEncoder(nn.Module):
         self.ACTION_IDLE=nn.Parameter(torch.randn(d)*.02)
         self.norm=RMSNorm(d)
 
-    def forward(self, states: Sequence[ActionState]) -> torch.Tensor:
+    def pack(self, states: Sequence[ActionState]):
         if not states: raise ValueError('empty state batch')
         dev=self.ACTION_PAD.device; dtype=self.ACTION_PAD.dtype
         cursor=[]; hands=[]; history=[]; profiles=[]; kinds=[]
@@ -138,15 +139,21 @@ class ActionStateEncoder(nn.Module):
             hands.append(tuple(float(x) for x in s.held+s.pending_tap))
             history.append((s.last_executed[0]/256,s.last_executed[1]/256,s.last_executed[2],min(s.dt,10.)/10.))
             profiles.append(self.cfg.profiles.index(s.profile)); kinds.append(KINDS.index(s.kind))
-        x=self.cursor(torch.tensor(cursor,device=dev,dtype=dtype))
-        x=x+self.hands(torch.tensor(hands,device=dev,dtype=dtype))/(126**.5)
-        x=x+self.history(torch.tensor(history,device=dev,dtype=dtype))
-        x=x+self.profile(torch.tensor(profiles,device=dev))+self.kind(torch.tensor(kinds,device=dev))
+        return (torch.tensor(cursor,device=dev,dtype=dtype),torch.tensor(hands,device=dev,dtype=dtype),
+                torch.tensor(history,device=dev,dtype=dtype),torch.tensor(profiles,device=dev),torch.tensor(kinds,device=dev))
+
+    def forward_packed(self,cursor,hands,history,profiles,kinds):
+        x=self.cursor(cursor)
+        x=x+self.hands(hands)/(126**.5)
+        x=x+self.history(history)
+        x=x+self.profile(profiles)+self.kind(kinds)
         # Feature context remains available for missing/idle symbols; no 0-vector alias.
-        kinds_t=torch.tensor(kinds,device=dev)
-        x=x+(kinds_t==KINDS.index('PAD')).unsqueeze(-1)*self.ACTION_PAD
-        x=x+(kinds_t==KINDS.index('IDLE')).unsqueeze(-1)*self.ACTION_IDLE
+        x=x+(kinds==KINDS.index('PAD')).unsqueeze(-1)*self.ACTION_PAD
+        x=x+(kinds==KINDS.index('IDLE')).unsqueeze(-1)*self.ACTION_IDLE
         return self.norm(x).unsqueeze(1)
+
+    def forward(self, states: Sequence[ActionState]) -> torch.Tensor:
+        return self.forward_packed(*self.pack(states))
 
 
 class ActionCentralAdapter(nn.Module):
@@ -379,7 +386,7 @@ class ActionTrajectoryDecoder(nn.Module):
         result['cursor_position_valid']=uv_valid
         return result
 
-class ActionHNet(nn.Module):
+class ActionHNet(StreamingGraphMixin,nn.Module):
     def __init__(self, cfg: Optional[ActionHNetConfig]=None):
         super().__init__()
         self.cfg=cfg or ActionHNetConfig()
@@ -391,7 +398,15 @@ class ActionHNet(nn.Module):
         else:
             self.decoder=ActionTrajectoryDecoder(self.cfg)
 
-    def forward(self, central, states, valid_steps=None, *, decode_steps=None, central_mask=None):
+    def forward(self, central, states, valid_steps=None, *, decode_steps=None, central_mask=None,use_cuda_graph=False):
+        self._check_stream_graph()
+        if self.cfg.parallel_decoder and central_mask is None:
+            encoder_state=self.state_encoder.pack(states)
+            decoder_state=self.decoder.pack_states(states,central.device,central.dtype)
+            def tensor_forward(central,encoder_state,decoder_state,valid_steps):
+                st=self.state_encoder.forward_packed(*encoder_state)
+                return self.decoder(central,st,None,valid_steps,decode_steps=decode_steps,_packed_state=decoder_state)
+            return self._run_stream_graph(('parallel_action',decode_steps),tensor_forward,(central,encoder_state,decoder_state,valid_steps),use_cuda_graph)
         st=self.state_encoder(states)
         if self.cfg.parallel_decoder:
             return self.decoder(central,st,states,valid_steps,decode_steps=decode_steps,central_mask=central_mask)
@@ -470,7 +485,7 @@ class ActionHNet(nn.Module):
     @torch.no_grad()
     def generate_action_chunk(self, central, states, *, commit_prefix=None, valid_steps=None,
                               compile_program=False, prepared_text=None, bindings=None,virtual_executors=None,
-                              first_step_only=False, central_mask=None):
+                              first_step_only=False, central_mask=None,use_cuda_graph=None):
         """Generate the native full horizon by default.
         first_step_only with commit_prefix=1 returns prefix-sized tensors/chunks.
         Text-ready rows use the full rollout to preserve future payload checks.
@@ -481,11 +496,14 @@ class ActionHNet(nn.Module):
         # Prefix-only tensors/chunk are opt-in. Text-ready rows retain the full
         # native rollout so future payload validation cannot be skipped.
         prefix=first_step_only and not any(s.text_ready and s.text_focus and not s.ime_preedit for s in states)
-        out=self(central,states,valid_steps,decode_steps=1 if prefix else None,central_mask=central_mask)
+        out=self(central,states,valid_steps,decode_steps=1 if prefix else None,central_mask=central_mask,use_cuda_graph=use_cuda_graph)
         H=out['valid_steps'].size(1)
         k=self.cfg.horizon if commit_prefix is None else commit_prefix
         if type(k) is not int or not 1<=k<=self.cfg.horizon: raise ValueError('invalid commit prefix')
         out['commit_mask']=out['valid_steps'] & (torch.arange(H,device=central.device)<k)
+        # One host transfer replaces per-field/per-step GPU scalar reads.
+        decoded=torch.cat([out['dx_ids'].unsqueeze(-1),out['dy_ids'].unsqueeze(-1),out['commands'],
+                           out['wheel'].unsqueeze(-1),out['text_selected'].long().unsqueeze(-1),out['valid_steps'].long().unsqueeze(-1)],-1).cpu().tolist()
         chunks=[]; programs=[]
         for row,s in enumerate(states):
             meta=dict(bindings[row]) if bindings is not None else {}
@@ -493,16 +511,16 @@ class ActionHNet(nn.Module):
             steps=[]
             payload_used=False
             for t in range(H):
+                values=decoded[row][t]
                 text=None
-                if bool(out['text_selected'][row,t]):
+                if values[66]:
                     if prepared_text is None or prepared_text[row] is None:
                         raise ValueError('TEXT_COMMIT selected without prepared payload')
                     if payload_used: raise ValueError('one prepared text transaction per chunk')
                     text=prepared_text[row]; payload_used=True
                 steps.append(ActionStep(str(t),t*self.cfg.step_ms,
-                    int(out['dx_ids'][row,t]),int(out['dy_ids'][row,t]),
-                    tuple(out['commands'][row,t].tolist()),int(out['wheel'][row,t]),text,
-                    'STATE' if bool(out['valid_steps'][row,t]) else 'PAD'))
+                    values[0],values[1],tuple(values[2:65]),values[65],text,
+                    'STATE' if values[67] else 'PAD'))
             cid=meta.pop('chunk_id','proposal-'+uuid4().hex)
             profile=meta.pop('profile',s.profile)
             if profile!=s.profile: raise ValueError('state/chunk profile mismatch')

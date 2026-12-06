@@ -27,6 +27,10 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
+if __package__:
+    from .stream_accel import StreamingGraphMixin
+else:
+    from stream_accel import StreamingGraphMixin
 
 
 # ---------------------------------------------------------------------------
@@ -1410,7 +1414,7 @@ class CentralHybridLM(nn.Module):
         return out, {}
 
 
-class HNetStage(nn.Module):
+class HNetStage(StreamingGraphMixin,nn.Module):
     """One recursive U-Net level: GDN-2 Enc -> Router -> Pack -> inner_module -> Scatter -> Dechunk -> GDN-2 Dec."""
 
     def __init__(
@@ -1837,12 +1841,13 @@ def _stream_center(m: CentralHybridLM, x, state, byte_pos, cum_ratio, *, graph_r
     return m.out_norm(x if m.ldm is not None else history[-1]), {'blocks': tuple(new), 'last_byte_pos': int(positions[0, -1]), 'count': s.get('count', 0) + x.size(1)}
 
 
-def _stream_stage(m: HNetStage, x, state, observed_id, byte_pos, cum_ratio, replay, trace, row, central_hook=None):
+def _stream_stage(m: HNetStage, x, state, observed_id, byte_pos, cum_ratio, replay, trace, row, central_hook=None,outer_graph=False):
     s = state or {}
     L = x.size(1)
     positions = torch.as_tensor(byte_pos, device=x.device, dtype=torch.long).reshape(1, L)
     ids = None if observed_id is None else torch.as_tensor(observed_id, device=x.device, dtype=torch.long).reshape(1, L)
-    h, enc = _stream_stack(x, m.encoder, m.enc_attnres, s.get('encoder'))
+    encoder=lambda x,states:_stream_stack(x,m.encoder,m.enc_attnres,states)
+    h, enc = m._run_stream_graph('outer_encoder',encoder,(x,s.get('encoder')),outer_graph)
     h = m.enc_norm(h)
     router = m.router
     q, k = F.normalize(router.q_proj(h).float(), dim=-1, eps=1e-6), F.normalize(router.k_proj(h).float(), dim=-1, eps=1e-6)
@@ -1885,7 +1890,7 @@ def _stream_stage(m: HNetStage, x, state, observed_id, byte_pos, cum_ratio, repl
         z = m.bottleneck_norm(m.bottleneck_lift(m.up_proj(h)))
         down_in = z
         if selected.numel():
-            zi, inner_state = _stream_body(m.inner, z[:, selected], inner_state, None, positions[:, selected], cum_ratio * m.spec.target_ratio, replay, trace, row, central_hook)
+            zi, inner_state = _stream_body(m.inner, z[:, selected], inner_state, None, positions[:, selected], cum_ratio * m.spec.target_ratio, replay, trace, row, central_hook,outer_graph)
             down_in = z.index_copy(1, selected, zi)
             last_selected = int(positions[0, selected[-1]])
         zd = m.down_proj(down_in)
@@ -1904,7 +1909,8 @@ def _stream_stage(m: HNetStage, x, state, observed_id, byte_pos, cum_ratio, repl
         next_dechunk = values[:, -1].clone() if L > 1 else values[:, -1]
     if m.spec.skip_scale > 0:
         hd = hd + m.spec.skip_scale * m.skip_proj(m.skip_dropout(h))
-    hd, dec = _stream_stack(hd, m.decoder, m.dec_attnres, s.get('decoder'))
+    decoder=lambda x,states:_stream_stack(x,m.decoder,m.dec_attnres,states)
+    hd, dec = m._run_stream_graph('outer_decoder',decoder,(hd,s.get('decoder')),outer_graph)
     need, script = s.get('utf8_remaining', 0), s.get('previous_script')
     if ids is not None:
         observed = ids[0].tolist()
@@ -1925,9 +1931,9 @@ def _stream_stage(m: HNetStage, x, state, observed_id, byte_pos, cum_ratio, repl
     return m.dec_norm(hd), new
 
 
-def _stream_body(m, x, state, observed_id, byte_pos, cum_ratio, replay, trace, row, central_hook=None):
+def _stream_body(m, x, state, observed_id, byte_pos, cum_ratio, replay, trace, row, central_hook=None,outer_graph=False):
     if isinstance(m, HNetStage):
-        return _stream_stage(m, x, state, observed_id, byte_pos, cum_ratio, replay, trace, row, central_hook)
+        return _stream_stage(m, x, state, observed_id, byte_pos, cum_ratio, replay, trace, row, central_hook,outer_graph)
     if isinstance(m, CentralHybridLM):
         if central_hook is not None:
             return central_hook(m, x, state, byte_pos, cum_ratio)
@@ -1971,7 +1977,7 @@ class HierarchicalHNetLM(nn.Module):
 
     def clear_cuda_graphs(self):
         for module in self.modules():
-            if isinstance(module, CentralHybridLM): module.clear_cuda_graphs()
+            if isinstance(module, (CentralHybridLM,HNetStage)): module.clear_cuda_graphs()
 
     def forward(
         self,
@@ -2072,7 +2078,7 @@ class HierarchicalHNetLM(nn.Module):
         boundary_replay: Optional[Dict[int, torch.Tensor]] = None, return_trace: bool = False,
         target_ids: Optional[torch.Tensor] = None, last_token_only: bool = False,
         bulk: bool = False, return_hidden: bool = False,
-        central_hook=None, use_cuda_graph: bool = False, graph_runner=None,
+        central_hook=None, use_cuda_graph: bool = False, graph_runner=None,use_outer_cuda_graph=False,
     ) -> Dict[str, torch.Tensor]:
         """Consume new bytes only; caches contain full KV history, not a bounded memory.
 
@@ -2119,7 +2125,7 @@ class HierarchicalHNetLM(nn.Module):
                 if cols.numel():
                     token = input_ids[row:row + 1, cols]
                     positions = torch.arange(offset, offset + cols.numel(), device=input_ids.device).unsqueeze(0)
-                    out, body_state = _stream_body(self.body, self.embed(token), body_state, token if isinstance(self.body, HNetStage) else None, positions, 1., boundary_replay, trace, row, central_hook)
+                    out, body_state = _stream_body(self.body, self.embed(token), body_state, token if isinstance(self.body, HNetStage) else None, positions, 1., boundary_replay, trace, row, central_hook,use_outer_cuda_graph)
                     values = values.index_copy(1, cols, out.to(values.dtype))
                     offset += cols.numel()
                 outputs.append(values)
@@ -2130,7 +2136,7 @@ class HierarchicalHNetLM(nn.Module):
                         values.append(self.embed.weight.new_zeros(1, 1, self.lm_head.in_features))
                         continue
                     token = input_ids[row:row + 1, col:col + 1]
-                    out, body_state = _stream_body(self.body, self.embed(token), body_state, int(token.item()), offset, 1., boundary_replay, trace, row, central_hook)
+                    out, body_state = _stream_body(self.body, self.embed(token), body_state, int(token.item()), offset, 1., boundary_replay, trace, row, central_hook,use_outer_cuda_graph)
                     values.append(out)
                     offset += 1
                 outputs.append(torch.cat(values, dim=1) if values else self.embed.weight.new_zeros(1, 0, self.lm_head.in_features))

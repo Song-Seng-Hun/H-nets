@@ -279,7 +279,124 @@ def _fatal_capture_probe():
 def test_fatal_capture_isolated_process_diagnosis_rollback_and_no_retry():
     """Fatal capture must never poison the test host or be mislabeled recovered."""
     import subprocess
-    code=f"import runpy; runpy.run_path({str(Path(__file__).resolve())!r})['_fatal_capture_probe']()"
-    result=subprocess.run([sys.executable,'-I','-B','-c',code],capture_output=True,text=True,timeout=60)
-    assert result.returncode==0,result.stdout+result.stderr
-    assert 'FATAL_CAPTURE_PROBE_PASS' in result.stdout
+    for probe in ('_fatal_capture_probe','_fatal_module_probe'):
+        code=f"import runpy; runpy.run_path({str(Path(__file__).resolve())!r})[{probe!r}]()"
+        result=subprocess.run([sys.executable,'-I','-B','-c',code],capture_output=True,text=True,timeout=60)
+        assert result.returncode==0,result.stdout+result.stderr
+        assert 'FATAL_CAPTURE_PROBE_PASS' in result.stdout
+
+
+def _fatal_module_probe():
+    """The shared module policy must preserve the same fatal capture boundary."""
+    import hnets.stream_accel as accel
+    m=ActionHNet(ActionHNetConfig.parallel(d_center=64,hidden_dim=32)).cuda().eval()
+    x=torch.randn(1,3,64,device='cuda');original=accel._CapturedCall;attempts=[]
+    def illegal(fn,args,stream):
+        attempts.append(1)
+        def unsupported(*inner):
+            if torch.cuda.is_current_stream_capturing():inner[0].sum().item()
+            return fn(*inner)
+        return original(unsupported,args,stream)
+    accel._CapturedCall=illegal
+    with torch.no_grad(),torch.autocast('cuda',dtype=torch.float16):
+        with pytest.raises(accel.GraphCaptureError,match='restart this process'):
+            m.generate_action_chunk(x,[ActionState()],commit_prefix=4)
+        assert m.cuda_graph_stats()['process_restart_required'] and len(attempts)==1
+        with pytest.raises(accel.GraphCaptureError,match='restart this process'):
+            m(x,[ActionState()],use_cuda_graph=False)
+        with pytest.raises(accel.GraphCaptureError,match='restart this process'):m.clear_cuda_graphs()
+        assert len(attempts)==1
+    print('FATAL_CAPTURE_PROBE_PASS',flush=True)
+
+
+@pytest.mark.skipif(os.environ.get('HNETS_GPU_TEST')!='1',reason='explicit GPU regression; CPU suite never allocates CUDA')
+def test_full_modal_graphs_mutable_states_delta_reset_and_grad_transitions():
+    """New action/text/vision captures must update tensor inputs, preserve deltas and reset.
+
+    Center-only tests cannot detect stale action snapshots, vision carry, or outer GDN state.
+    """
+    from dataclasses import asdict,replace
+    from hnets.vision_hit import VisionHiTEncoder,VisionHiTConfig
+    m=tiny().cuda();action=ActionHNet(ActionHNetConfig.parallel(d_center=64,hidden_dim=32)).cuda().eval()
+    vision=VisionHiTEncoder(VisionHiTConfig(img_size=64,d_lv1=32,d_lv2=64,d_lv3=64,heads_lv1=4,heads_lv2=4,heads_lv3=4,window_size=2,num_slots=4,n_registers=2)).cuda().eval()
+    adapter=CentralPrefixAdapter(64).cuda().eval()
+    auto=MultimodalSession(m,action_model=action,vision_adapter=adapter,rolling_window=True,max_center_tokens=8)
+    native=MultimodalSession(m,action_model=action,vision_adapter=adapter,rolling_window=True,max_center_tokens=8,use_cuda_graph=False)
+    av=bv=None;frame=None
+    with torch.no_grad(),torch.autocast('cuda',dtype=torch.float16):
+        for i in range(6):
+            if i==3:auto.reset();native.reset();av=bv=None
+            frame=torch.randn(1,3,64,64,device='cuda')
+            ap,av=vision.encode_stream_step(frame,av,frame_id=i)
+            bp,bv=vision.encode_stream_step(frame,bv,frame_id=i,use_cuda_graph=False)
+            assert_exact_tree(asdict(ap),asdict(bp));assert_exact_tree(asdict(av),asdict(bv))
+            ah=auto.consume_vision(ap,auto.stamp(i,source='vision',frame_seq=i))['hidden']
+            bh=native.consume_vision(bp,native.stamp(i,source='vision',frame_seq=i))['hidden']
+            assert torch.equal(ah,bh)
+            held=tuple(j==i for j in range(63))
+            state=replace(ActionState(),cursor_uv=(i/10,.3),held=held,owned=held,last_executed=(float(i),0.,0.))
+            ac=auto.consume_action(state,auto.stamp(i,source='hands'))['hidden']
+            bc=native.consume_action(state,native.stamp(i,source='hands'))['hidden']
+            for horizon in (4,1):
+                kw=dict(commit_prefix=horizon,first_step_only=horizon==1,bindings=[{'chunk_id':'fixed'}])
+                a=action.generate_action_chunk(torch.cat([ah,ac],1),[state],**kw)
+                b=action.generate_action_chunk(torch.cat([bh,bc],1),[state],use_cuda_graph=False,**kw)
+                assert_exact_tree(a,b)
+            ids=torch.tensor([[65,73,33,32]],device='cuda')
+            a=auto.consume_text(ids,auto.stamp(i,source='text'));b=native.consume_text(ids,native.stamp(i,source='text'))
+            assert torch.equal(a['logits'],b['logits'])
+            assert_exact_tree(auto.center_state,native.center_state);assert_exact_tree(asdict(auto.text_cache),asdict(native.text_cache))
+        replays=vision.cuda_graph_stats()['replays']
+        ap,av=vision.encode_stream_step(frame,av,frame_delta_tau=1.,frame_id=10)
+        bp,bv=vision.encode_stream_step(frame,bv,frame_delta_tau=1.,frame_id=10,use_cuda_graph=False)
+        assert_exact_tree(asdict(ap),asdict(bp));assert_exact_tree(asdict(av),asdict(bv))
+        changed=frame.clone();changed[:,:,:32,:32]+=1
+        ap,av=vision.encode_stream_step(changed,av,window_delta_tau=.01,frame_id=11)
+        bp,bv=vision.encode_stream_step(changed,bv,window_delta_tau=.01,frame_id=11,use_cuda_graph=False)
+        assert_exact_tree(asdict(ap),asdict(bp));assert_exact_tree(asdict(av),asdict(bv))
+        assert av.skipped_windows>0 and vision.cuda_graph_stats()['replays']==replays
+    assert action.cuda_graph_stats()['replays']>0 and m.body.cuda_graph_stats()['replays']>0
+    action_replays=action.cuda_graph_stats()['replays'];vision_replays=vision.cuda_graph_stats()['replays']
+    action.train();vision.train();m.train()
+    with torch.no_grad(),torch.autocast('cuda',dtype=torch.float16):
+        action.generate_action_chunk(ah,[ActionState()],commit_prefix=4)
+        vision.encode_stream_step(frame)
+    assert action.cuda_graph_stats()['replays']==action_replays and vision.cuda_graph_stats()['replays']==vision_replays
+    action.eval();vision.eval();m.eval();auto.reset()
+    with torch.autocast('cuda',dtype=torch.float16):
+        out=action(ah.detach(),[ActionState()],use_cuda_graph=None)
+        pkt,_=vision.encode_stream_step(frame)
+        text=auto.consume_text(ids,auto.stamp(0,source='grad'))
+        loss=out['angle_logits'].square().mean()+pkt.tokens.square().mean()+text['logits'].square().mean()
+    assert out['angle_logits'].requires_grad and pkt.tokens.requires_grad and text['logits'].requires_grad
+    loss.backward()
+    assert action.cuda_graph_stats()['replays']==action_replays and vision.cuda_graph_stats()['replays']==vision_replays
+
+
+@pytest.mark.skipif(os.environ.get('HNETS_GPU_TEST')!='1',reason='explicit GPU regression; CPU suite never allocates CUDA')
+def test_module_graph_policy_safe_allocation_budget_and_lifecycle(monkeypatch):
+    """Shared module dispatch needs its own allocation/warn/lifecycle coverage."""
+    import warnings
+    import hnets.stream_accel as accel
+    m=ActionHNet(ActionHNetConfig.parallel(d_center=64,hidden_dim=32)).cuda().eval()
+    x=torch.ones(1,3,64,device='cuda');fn=lambda x:x+1
+    with torch.no_grad():
+        assert torch.equal(m._run_stream_graph('first',fn,(x,)),fn(x))
+        runner=m._stream_graph_runner;runner.max_graph_entries=1
+        with pytest.warns(RuntimeWarning,match='cache budget reached'):m._run_stream_graph('second',fn,(x,))
+        with warnings.catch_warnings(record=True) as emitted:m._run_stream_graph('third',fn,(x,))
+        assert not emitted and m.cuda_graph_stats()['native_calls']==2 and m.cuda_graph_stats()['entries']==1
+        m.clear_cuda_graphs();runner.max_graph_entries=32
+        def fail(*args):raise accel.GraphAllocationError('injected pre-capture graph allocation')
+        monkeypatch.setattr(accel,'_CapturedCall',fail)
+        with pytest.warns(RuntimeWarning,match='allocation failure'):out=m._run_stream_graph('allocation',fn,(x,))
+        assert torch.equal(out,fn(x)) and m.cuda_graph_stats()['automatic_disabled']
+        assert m.cuda_graph_stats()['capture_failures']==1
+        with warnings.catch_warnings(record=True) as emitted:m._run_stream_graph('again',fn,(x,))
+        assert not emitted and m.cuda_graph_stats()['capture_failures']==1
+        with pytest.raises(RuntimeError,match='disabled after allocation failure'):m._run_stream_graph('explicit_disabled',fn,(x,),True)
+        m.clear_cuda_graphs()
+        with pytest.raises(accel.GraphAllocationError):m._run_stream_graph('explicit',fn,(x,),True)
+        monkeypatch.undo();m.clear_cuda_graphs();m._run_stream_graph('healthy',fn,(x,))
+        clone=copy.deepcopy(m);assert clone.cuda_graph_stats()['entries']==0
+        m.to('cuda');assert m.cuda_graph_stats()['entries']==0

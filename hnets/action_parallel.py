@@ -159,6 +159,8 @@ class ParallelActionTrajectoryDecoder(nn.Module):
         angles = torch.arange(cfg.polar_n_angles, dtype=torch.float32) * (2.0 * math.pi / cfg.polar_n_angles)
         self.register_buffer("cos_bins", torch.cos(angles))
         self.register_buffer("sin_bins", torch.sin(angles))
+        self.register_buffer('_modifier_indices',torch.tensor(MODIFIERS,dtype=torch.long),persistent=False)
+        self.register_buffer('_ordinary_indices',torch.tensor([i for i in range(63) if i not in MODIFIERS],dtype=torch.long),persistent=False)
 
     def _quantize_to_motion_id(self, val: torch.Tensor) -> torch.Tensor:
         return (val.unsqueeze(-1) - self.motion_values).abs().argmin(dim=-1)
@@ -237,6 +239,18 @@ class ParallelActionTrajectoryDecoder(nn.Module):
             torch.cat([tx0, self.text_head(hf_btn).squeeze(-1)], dim=1),
         )
 
+    def pack_states(self,states,dev,dtype):
+        return (torch.tensor([s.held for s in states],device=dev,dtype=torch.bool),
+                torch.tensor([s.owned for s in states],device=dev,dtype=torch.bool),
+                torch.tensor([s.pending_tap for s in states],device=dev,dtype=torch.bool),
+                torch.tensor([s.supported for s in states],device=dev,dtype=torch.bool),
+                torch.tensor([s.cursor_uv if s.cursor_position_valid else (0.,0.) for s in states],device=dev,dtype=dtype),
+                torch.tensor([(s.width-1,s.height-1) for s in states],device=dev,dtype=dtype),
+                torch.tensor([s.cursor_position_valid for s in states],device=dev,dtype=torch.bool),
+                torch.tensor([s.text_ready and s.text_focus and not s.ime_preedit for s in states],device=dev,dtype=torch.bool),
+                torch.tensor([s.last_executed for s in states],device=dev,dtype=dtype),
+                torch.tensor([256.,256.,1.],device=dev,dtype=dtype))
+
     def forward(
         self,
         central: torch.Tensor,
@@ -246,13 +260,14 @@ class ParallelActionTrajectoryDecoder(nn.Module):
         *,
         decode_steps: Optional[int] = None,
         central_mask: Optional[torch.Tensor] = None,
+        _packed_state=None,
     ):
         b = central.size(0)
         cfg = self.cfg
         H = cfg.horizon
         if central.ndim != 3 or central.size(1) < 1 or central.size(2) != cfg.d_center:
             raise ValueError("central must be [B, N>=1, d_center]")
-        if state_token.shape != (b, 1, cfg.d_center) or len(states) != b:
+        if state_token.shape != (b, 1, cfg.d_center) or (_packed_state is None and len(states) != b):
             raise ValueError("one state_token [B,1,d_center] and ActionState per batch row required")
         dev, dtype = central.device, central.dtype
         if valid_steps is None:
@@ -265,23 +280,7 @@ class ParallelActionTrajectoryDecoder(nn.Module):
             H = decode_steps
             valid_steps = valid_steps[:, :H]
 
-        held0 = torch.tensor([s.held for s in states], device=dev, dtype=torch.bool)
-        owned0 = torch.tensor([s.owned for s in states], device=dev, dtype=torch.bool)
-        pending0 = torch.tensor([s.pending_tap for s in states], device=dev, dtype=torch.bool)
-        supported = torch.tensor([s.supported for s in states], device=dev, dtype=torch.bool)
-        uv0 = torch.tensor(
-            [s.cursor_uv if s.cursor_position_valid else (0.0, 0.0) for s in states],
-            device=dev,
-            dtype=dtype,
-        )
-        geom = torch.tensor([(s.width - 1, s.height - 1) for s in states], device=dev, dtype=dtype)
-        uv_valid = torch.tensor([s.cursor_position_valid for s in states], device=dev, dtype=torch.bool)
-        ready0 = torch.tensor(
-            [s.text_ready and s.text_focus and not s.ime_preedit for s in states],
-            device=dev,
-            dtype=torch.bool,
-        )
-        last0 = torch.tensor([s.last_executed for s in states], device=dev, dtype=dtype)
+        held0,owned0,pending0,supported,uv0,geom,uv_valid,ready0,last0,motion_scale = self.pack_states(states,dev,dtype) if _packed_state is None else _packed_state
 
         # 1) Pool [B, N, D] brain representation + build context and waypoint
         pooled_central = self.token_pool(central, state_token, central_mask=central_mask)
@@ -299,12 +298,12 @@ class ParallelActionTrajectoryDecoder(nn.Module):
             dist0 = err0.norm(dim=-1, keepdim=True)
             feat0 = torch.cat(
                 [uv0, held0.to(dtype), pending0.to(dtype),
-                 last0 / last0.new_tensor([256.0, 256.0, 1.0]), wp_uv, err0, dist0],
+                 last0 / motion_scale, wp_uv, err0, dist0],
                 -1,
             )
         else:
             feat0 = torch.cat(
-                [uv0, held0.to(dtype), pending0.to(dtype), last0 / last0.new_tensor([256.0, 256.0, 1.0])],
+                [uv0, held0.to(dtype), pending0.to(dtype), last0 / motion_scale],
                 -1,
             )
 
@@ -353,7 +352,7 @@ class ParallelActionTrajectoryDecoder(nn.Module):
         )
 
         # 5) Deterministic codec feasibility & discrete state scan (no gradients)
-        ordinary = [i for i in range(63) if i not in MODIFIERS]
+        ordinary,modifiers = self._ordinary_indices,self._modifier_indices
         held, owned, pending, ready = held0, owned0, pending0, ready0
         uv = uv0
         feas_list, text_ok_list, cmd_list, tx_sel_list = [], [], [], []
@@ -368,21 +367,21 @@ class ParallelActionTrajectoryDecoder(nn.Module):
             feasible[:, :, 1:] &= supported.unsqueeze(-1)
             feas_list.append(feasible)
 
-            text_ok = ready & ~held[:, MODIFIERS].any(-1)
+            text_ok = ready & ~held[:, modifiers].any(-1)
             text_ok_list.append(text_ok)
 
             with torch.no_grad():
                 ch_t = raw_channels[:, t].masked_fill(~feasible, -1e4)
                 choice = ch_t.argmax(-1)
                 ordinary_tap = (choice[:, ordinary] == 3).any(-1)
-                modifier_taps = choice[:, MODIFIERS] == 3
+                modifier_taps = choice[:, modifiers] == 3
                 first = modifier_taps.long().argmax(-1)
                 allow = (
                     (torch.arange(len(MODIFIERS), device=dev).unsqueeze(0) == first.unsqueeze(-1))
                     & ~ordinary_tap.unsqueeze(-1)
                 )
                 decode_feasible = feasible.clone()
-                decode_feasible[:, MODIFIERS, 3] &= allow | (
+                decode_feasible[:, modifiers, 3] &= allow | (
                     ~modifier_taps.any(-1, keepdim=True) & ~ordinary_tap.unsqueeze(-1)
                 )
                 decode_ch = ch_t.masked_fill(~decode_feasible, -1e4)

@@ -205,6 +205,8 @@ class MultimodalSession:
 
     def clear_cuda_graphs(self):
         if self.graph_runner is not None: self.graph_runner.clear()
+        for module in self.lm.modules():
+            if isinstance(module,HNetStage):module.clear_cuda_graphs()
 
     def cuda_graph_stats(self) -> dict:
         """Diagnostic snapshot; counters/recovery policy are scoped to this epoch."""
@@ -246,7 +248,8 @@ class MultimodalSession:
                 record=dict(asdict(stamp),kind=kind,center_count=0 if self.center_state is None else self.center_state['count'])
                 self.tape=self.tape+[record]
                 if self.rolling_window or self.sash_config is not None: self.tape=self.tape[-self.max_center_tokens:]
-            except Exception:
+            except Exception as error:
+                if isinstance(error,GraphCaptureError) and not isinstance(error,GraphAllocationError):self._graph_process_failed=True
                 # Native streaming returns fresh tensors/dicts; restoring references
                 # also restores the outer cache after a mid-event budget failure.
                 for name,value in before.items(): setattr(self,name,value)
@@ -433,7 +436,8 @@ class MultimodalSession:
             raise ValueError('nonempty [1,L] text required')
         def work():
             out=self.lm.prefill(input_ids,self.text_cache,target_ids=target_ids,
-                boundary_replay=boundary_replay,central_hook=self._text_hook)
+                boundary_replay=boundary_replay,central_hook=self._text_hook,
+                use_outer_cuda_graph=None if self._auto_cuda_graph or self.graph_runner is not None else False)
             self.text_cache=out['cache']
             return dict(out)
         return self._event(stamp,'text',work)

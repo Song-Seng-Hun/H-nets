@@ -6,8 +6,71 @@ The runner is created lazily on the first eligible event. CPU, training,
 grad-enabled, non-rolling and SASH sessions retain native dispatch by default.
 Set `use_cuda_graph=False` to select native execution for a rolling session;
 `use_cuda_graph=True` explicitly requests capture and retains its strict guards.
-This accelerates the frozen **central** stream, not
-vision/audio encoders, outer byte GDN stacks, training, or OS execution.
+Rolling sessions also select outer text GDN stack capture. Parallel action
+generation and full-frame vision streaming select capture on their own owners.
+Audio encoding, cache-free model training and OS execution keep native behavior.
+
+## Full-modal streaming
+
+```python
+lm.eval(); vision.eval(); action.eval()
+session = MultimodalSession(lm, vision_adapter=adapter, action_model=action,
+                            rolling_window=True, max_center_tokens=256)
+with torch.no_grad(), torch.autocast('cuda', dtype=torch.float16):
+    packet, vision_state = vision.encode_stream_step(frame, vision_state)
+    # Consume vision/action/text using their original session stamps.
+    proposal = action.generate_action_chunk(hidden, states, commit_prefix=4)
+```
+
+`VisionHiTEncoder.encode_stream_step(..., use_cuda_graph=None)` captures the
+fixed full-frame tensor path, including dynamic slot carry. Full-frame delta
+skip keeps its early reuse result; changed-window compaction stays native.
+`ActionHNet.generate_action_chunk(..., use_cuda_graph=None)` captures the
+parallel decoder and state encoder after tensorizing current ActionState values.
+Changing held/owned/ready/cursor/history values updates graph inputs without a
+new signature. Its CPU codec/chunk construction remains outside capture and
+uses one batched output transfer. Central masks and the serial action decoder
+remain native. Plain `ActionHNet.forward` defaults to native; it accepts the same
+keyword for explicit inference use. Generation already has its original
+`no_grad` contract.
+
+These are independent owners. To select native execution throughout, pass
+`use_cuda_graph=False` to the session, vision stream step, and action generation.
+The session flag selects center and outer text dispatch; it does not control
+separately invoked vision/action objects. Outside a rolling session, bulk LM
+`prefill(..., use_outer_cuda_graph=None)` can opt into eligible outer stack
+capture; its default is native. Routing, byte metadata, selected-token dispatch,
+dechunk clocks and central event boundaries remain outside those stack graphs.
+
+Action, vision and each outer stage reuse `CenterGraphRunner` with at most32
+entries per owner. Inspect `action.cuda_graph_stats()`,
+`vision.cuda_graph_stats()`, or each `HNetStage.cuda_graph_stats()`; `native_calls`
+counts capacity fallback for unseen signatures. A capacity fallback warns once.
+`clear_cuda_graphs()` clears an owner's cache and permits retry after safe
+pre-capture allocation failure; device/dtype `_apply` also invalidates caches.
+Session reset clears center/outer caches and stream states; the externally owned
+vision state is reset by passing `None`. Pure action/vision graphs accept fresh
+state tensors and do not retain caller-owned recurrent buffers. Runtime caches,
+locks and streams are omitted by module copying/serialization; persist model
+`state_dict`, whose names/shapes/dtypes are unchanged. Nonpersistent index
+buffers keep GPU list indexing outside capture without adding checkpoint keys.
+
+All owners share the established failure boundary: automatic pre-capture
+graph-owned allocation failure warns, records diagnostics, disables automatic
+capture and retries native math. Explicit `True` raises; if a safe allocation
+failure already disabled an owner, clear it before explicitly requesting capture.
+Native warmup/native retry/replay errors propagate. Actual capture failure sets
+a fatal owner flag and requires discarding/restarting the process; clearing or
+resetting does not heal it. Automatic dispatch stays native on CPU, in training
+and when gradients are enabled; explicit False selects native execution.
+Maintain the single-owner, serialized capture, stable memory and
+prewarmed signature conditions below; use native from startup otherwise.
+
+The RTX2060 150M fixed32-slot +1-action +4-byte protocol measured steady mean
+VBA147.07->64.51ms and talk-inclusive296.32->107.45ms in one frozen ABBA, with
+peak1084.41MB. Candidate cold maxima were2.65-3.36s VBA and4.35-5.27s with talk;
+prewarm before arming a real-time loop. These results cover that fixed workload,
+not arbitrary resolutions, routing shapes, application accuracy or cold5Hz.
 
 ## Text
 
