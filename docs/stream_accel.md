@@ -238,3 +238,6 @@ native/graph output and state contract. CUDA graphs remain lazy runtime caches:
 prewarm each fixed shape/signature with a serialized sole GPU owner before a
 latency-critical loop. Keep the existing bounded cache and capture-failure rules
 above. Persist model weights, not graph runtime objects.
+
+See [single-center Haru branches](haru_parallel.md) for the unified tick,
+fixed-memory conditional text readout and AR/scoring distinction.

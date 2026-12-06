@@ -151,7 +151,7 @@ class MultimodalSession:
     """
     def __init__(self,lm: HierarchicalHNetLM,*,vision_adapter: Optional[CentralPrefixAdapter]=None,
                  action_model: Optional[ActionHNet]=None,audio_adapter: Optional['AudioCentralAdapter']=None,
-                 platon_fusion: Optional[PlatonSlotFusion]=None,
+                 platon_fusion: Optional[PlatonSlotFusion]=None,enable_platon: bool=True,
                  central_cum_ratio: float=1.,max_center_tokens: int=2048,session_epoch: Optional[str]=None,
                  use_cuda_graph: Optional[bool]=None,max_graph_entries: int=32,rolling_window: bool=False,
                  sash_config: Optional[SashConfig]=None):
@@ -171,7 +171,7 @@ class MultimodalSession:
         self.vision_adapter=vision_adapter or CentralPrefixAdapter(lm.cfg.center.dim)
         self.action_model=action_model or ActionHNet(ActionHNetConfig(d_center=lm.cfg.center.dim))
         self.audio_adapter=audio_adapter
-        self.platon_fusion=platon_fusion or PlatonSlotFusion(lm.cfg.center.dim)
+        self.platon_fusion=(platon_fusion or PlatonSlotFusion(lm.cfg.center.dim)) if enable_platon else None
         self.central_cum_ratio=float(central_cum_ratio)
         self.max_center_tokens=max_center_tokens
         self.rolling_window=rolling_window
@@ -489,6 +489,7 @@ class MultimodalSession:
         idle_modalities: Sequence[str] = (),
     ) -> dict:
         """Align compressed modal streams with learned per-modal PAD/IDLE vectors and append."""
+        if self.platon_fusion is None:raise SessionConflict('aligned fusion is disabled for this session')
         def work():
             fused = self.platon_fusion.align_and_fuse(streams, target_len=target_len, idle_modalities=idle_modalities)
             if fused['tokens'].size(0) != 1:
@@ -499,6 +500,39 @@ class MultimodalSession:
                 self.session_mode = 'multimodal'
             return {'hidden': out, 'presence': fused['presence'], 'length': fused['length'], 'skipped': False}
         return self._event(stamp, 'aligned_slot', work)
+
+    def step_parallel(self,packet: VisionPacket,state: ActionState,stamp: EventStamp,*,
+                      commit_prefix: Optional[int]=None,action_targets: Optional[dict]=None,
+                      valid_steps: Optional[torch.Tensor]=None,decode_action: bool=True,
+                      action_state_bias: Optional[torch.Tensor]=None,generate_talk: bool=False,
+                      talk_prompt_ids: Optional[torch.Tensor]=None,talk_target_ids: Optional[torch.Tensor]=None,
+                      max_talk_bytes: int=8) -> dict:
+        """One owned center event; S16 reads the complete vision+state hidden tape."""
+        if not self.action_model.cfg.parallel_decoder:raise ValueError('parallel tick requires S16 action decoder')
+        if packet.tokens.ndim!=3 or packet.tokens.size(0)!=1:raise ValueError('vision batch must be1')
+        if action_targets is not None and not decode_action:raise ValueError('action targets require action readout')
+        if action_state_bias is not None and (action_state_bias.shape!=(1,1,self.lm.cfg.center.dim) or not action_state_bias.dtype.is_floating_point or action_state_bias.device!=packet.tokens.device):raise ValueError('action-state bias must be floating[1,1,Dcenter] on packet device')
+        if type(generate_talk) is not bool:raise ValueError('generate_talk must be bool')
+        if (generate_talk or talk_target_ids is not None) and talk_prompt_ids is None:raise ValueError('talk requires explicit prompt IDs')
+        if generate_talk and talk_target_ids is not None:raise ValueError('choose talk generation or teacher forcing')
+        def work():
+            ordered=self.vision_adapter._prepare_packet(packet)
+            idx=ordered.valid[0].nonzero(as_tuple=True)[0]
+            if not idx.numel():raise ValueError('parallel tick requires valid vision slots')
+            vision=self.vision_adapter.project_vision(ordered)[:,idx]
+            action=self.action_model.central_adapter.project(self.action_model.state_encoder([state]))
+            if action_state_bias is not None:action=action+action_state_bias.to(action.dtype)
+            hidden=self._append(torch.cat((vision,action),dim=1),'parallel',{'has_vision':True,'has_action':True})
+            self.session_mode='multimodal'
+            self.observations={**self.observations,'vision':dict(frame_id=packet.frame_id,frame_seq=stamp.frame_seq,target_version=stamp.target_version,source=stamp.source,available_at_ms=stamp.available_at_ms,capture_ms=stamp.capture_ms)}
+            self.raw_cursors={**self.raw_cursors,'action':dict(cursor_kind=state.cursor_kind,cursor_uv=state.cursor_uv)}
+            result={'hidden':hidden}
+            if decode_action:
+                result['action']=self.action_model.compute_action_losses(hidden,[state],action_targets,valid_steps=valid_steps) if action_targets is not None else self.action_model.generate_action_chunk(hidden,[state],commit_prefix=commit_prefix,valid_steps=valid_steps,bindings=[dict(chunk_id=f'{stamp.session_epoch}:{stamp.event_seq}:action')],use_cuda_graph=None if self._auto_cuda_graph or self.graph_runner is not None else False)
+            if generate_talk or talk_target_ids is not None:
+                result['talk']=self.lm.readout_shared_text(hidden,talk_prompt_ids,target_ids=talk_target_ids,max_new_tokens=max_talk_bytes if generate_talk else 0,text_adapter=self.vision_adapter.adapt_text,use_cuda_graph=None if self._auto_cuda_graph or self.graph_runner is not None else False)
+            return result
+        return self._event(stamp,'parallel',work)
 
     def action_readout(self) -> torch.Tensor:
         """Exact hand readout: central hidden AFTER latest action-state ingest.
