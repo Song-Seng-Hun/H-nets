@@ -241,3 +241,32 @@ above. Persist model weights, not graph runtime objects.
 
 See [single-center Haru branches](haru_parallel.md) for the unified tick,
 fixed-memory conditional text readout and AR/scoring distinction.
+
+
+## Full-window center replay
+
+When an existing center runner has a full-window shape hint and the retained
+state plus this event fills that window, the complete center tensor body uses
+one graph replay. The same layer order, FP32 lattice/GDN recurrence and output
+normalization serve native and graph dispatch. Event trimming/RoPE rebasing,
+position/count metadata and session commit remain outside capture. Cold/growing
+shapes retain the existing layer/depth dispatch through that shared body.
+
+This is selected by the existing rolling-session automatic CUDA eval/no-grad
+path; there is no additional feature flag. `use_cuda_graph=False` selects native
+center execution. The existing32-entry budget, native capacity fallback, reset/
+parameter-storage invalidation and fatal-capture rules above apply. First use
+of the full-window signature captures lazily: prewarm before a latency-critical
+loop and report cold capture separately. Returned state stays caller-owned.
+The optimization applies to both v1 and v2 action consumers without changing
+their heads, capability masks, temporal frame geometry or Vision slot count.
+
+Measured tradeoffs (RTX2060, temporal4/256x256, trained v1/v2 heads, shared
+desktop): each of the eight arm medians decreased; the mean of those medians
+was 46.04ms before and 39.25ms after. Two p95 arms increased. Seven of eight
+arms met p95<=50ms; one FPS v2 arm measured 50.564ms, so the 20 Hz goal
+in every arm was not achieved. These are observations from 20 samples per arm,
+not an unconditional speed or tail-latency guarantee. Observed median prewarm
+cost increased from 2.379s to 2.547s; keep cold/prewarm costs separate.
+The existing auto path retains this equivalent warmed full-window replay for
+the measured median benefit. `use_cuda_graph=False` selects native execution.

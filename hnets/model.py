@@ -1808,15 +1808,8 @@ def _center_layer(m, i, history, x, M, P, old, v0, dt_norm, valid, h_override=No
     return out, vr, bs, x, M, P
 
 
-def _stream_center(m: CentralHybridLM, x, state, byte_pos, cum_ratio, *, graph_runner=None):
-    if graph_runner is not None: graph_runner.validate(m, x)
-    s = state or {}
-    valid = torch.ones(x.shape[:2], dtype=torch.bool, device=x.device)
-    positions = torch.as_tensor(byte_pos, device=x.device, dtype=torch.long).reshape(1, -1)
-    previous = positions[:, :1] - 1 if 'last_byte_pos' not in s else positions.new_full((1, 1), s['last_byte_pos'])
-    dt = (positions - torch.cat([previous, positions[:, :-1]], dim=1)).float().clamp_min(1.)
-    dt_norm = torch.log1p(dt) / math.log1p(1 / max(cum_ratio, 1e-4))
-    states, new, v0, history = s.get('blocks'), [], None, [x]
+def _stream_center_body(m, x, states, dt_norm, valid, graph_runner=None, count=0):
+    new, v0, history = [], None, [x]
     M = P = None
     if m.ldm is not None:
         slots = m.spec.ldm_slots
@@ -1826,7 +1819,7 @@ def _stream_center(m: CentralHybridLM, x, state, byte_pos, cum_ratio, *, graph_r
         old = states[i] if states else None
         args = (tuple(history), x, M, P, old, v0, dt_norm, valid)
         fn = lambda *args, i=i: _center_layer(m, i, *args)
-        stable = sym == 'G' or (graph_runner is not None and graph_runner.max_center_tokens == s.get('count', 0) + x.size(1))
+        stable = sym == 'G' or (graph_runner is not None and graph_runner.max_center_tokens == count + x.size(1))
         if graph_runner is not None and stable and old is not None:
             out, vr, bs, x, M, P = graph_runner.run(('layer', i), fn, args)
         elif graph_runner is not None and sym != 'G' and (m.attnres is not None or m.ldm is not None):
@@ -1838,7 +1831,27 @@ def _stream_center(m: CentralHybridLM, x, state, byte_pos, cum_ratio, *, graph_r
         if sym == 'G' and v0 is None: v0 = vr
         if m.ldm is None: history.append(out)
         new.append(bs)
-    return m.out_norm(x if m.ldm is not None else history[-1]), {'blocks': tuple(new), 'last_byte_pos': int(positions[0, -1]), 'count': s.get('count', 0) + x.size(1)}
+    return m.out_norm(x if m.ldm is not None else history[-1]), tuple(new)
+
+
+def _stream_center(m: CentralHybridLM, x, state, byte_pos, cum_ratio, *, graph_runner=None):
+    if graph_runner is not None: graph_runner.validate(m, x)
+    s = state or {}
+    valid = torch.ones(x.shape[:2], dtype=torch.bool, device=x.device)
+    positions = torch.as_tensor(byte_pos, device=x.device, dtype=torch.long).reshape(1, -1)
+    previous = positions[:, :1] - 1 if 'last_byte_pos' not in s else positions.new_full((1, 1), s['last_byte_pos'])
+    dt = (positions - torch.cat([previous, positions[:, :-1]], dim=1)).float().clamp_min(1.)
+    dt_norm = torch.log1p(dt) / math.log1p(1 / max(cum_ratio, 1e-4))
+    states = s.get('blocks')
+    count = s.get('count', 0)
+    # A full rolling window has fixed KV and recurrent tensor shapes. Capture
+    # the same body once, avoiding per-layer input copies/launches/clones.
+    if graph_runner is not None and states is not None and graph_runner.max_center_tokens == count + x.size(1):
+        fn = lambda *args: _stream_center_body(m, *args)
+        y, new = graph_runner.run(('center_window',), fn, (x, states, dt_norm, valid))
+    else:
+        y, new = _stream_center_body(m, x, states, dt_norm, valid, graph_runner, count)
+    return y, {'blocks': new, 'last_byte_pos': int(positions[0, -1]), 'count': count + x.size(1)}
 
 
 def _stream_stage(m: HNetStage, x, state, observed_id, byte_pos, cum_ratio, replay, trace, row, central_hook=None,outer_graph=False):

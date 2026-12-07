@@ -428,3 +428,30 @@ def test_temporal_still_clip_carry_delta_and_graph_parity(tpatch):
         vision.clear_cuda_graphs()
         a,av=vision.encode_stream_step(still,None);b,bv=vision.encode_stream_step(still,None,use_cuda_graph=False)
         assert_exact_tree(asdict(a),asdict(b));assert_exact_tree(asdict(av),asdict(bv))
+
+
+@pytest.mark.parametrize('depth',['attnres','ldm'])
+def test_full_window_center_dispatch_is_functional_and_exact(depth):
+    from hnets.model import _stream_center
+    m=tiny(depth).body.inner;x=torch.randn(1,3,64)
+    class RecordingRunner:
+        max_center_tokens=6
+        def __init__(self):self.keys=[]
+        def validate(self,center,value):assert center is m
+        def run(self,key,fn,args):self.keys.append(key);return fn(*args)
+    runner=RecordingRunner()
+    with torch.no_grad():
+        _,state=_stream_center(m,x,None,torch.arange(3),.5)
+        saved=copy.deepcopy(state)
+        reference,expected=_stream_center(m,x,state,torch.arange(3,6),.5)
+        actual,observed=_stream_center(m,x,state,torch.arange(3,6),.5,graph_runner=runner)
+        assert_exact_tree((actual,observed),(reference,expected))
+        assert_exact_tree(state,saved)
+        assert runner.keys==[('center_window',)]
+        assert all(b['lattice'].dtype==torch.float32 for b in observed['blocks'])
+        # Cold state is never sent to the full-window capture.
+        runner.keys=[]
+        cold,cs=_stream_center(m,x,None,torch.arange(3),.5,graph_runner=runner)
+        native,ns=_stream_center(m,x,None,torch.arange(3),.5)
+        assert_exact_tree((cold,cs),(native,ns))
+        assert ('center_window',) not in runner.keys
