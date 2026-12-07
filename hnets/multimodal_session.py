@@ -505,6 +505,7 @@ class MultimodalSession:
                       commit_prefix: Optional[int]=None,action_targets: Optional[dict]=None,
                       valid_steps: Optional[torch.Tensor]=None,decode_action: bool=True,
                       action_state_bias: Optional[torch.Tensor]=None,generate_talk: bool=False,
+                      action_motion=None,
                       talk_prompt_ids: Optional[torch.Tensor]=None,talk_target_ids: Optional[torch.Tensor]=None,
                       max_talk_bytes: int=8) -> dict:
         """One owned center event; S16 reads the complete vision+state hidden tape."""
@@ -528,7 +529,9 @@ class MultimodalSession:
             self.raw_cursors={**self.raw_cursors,'action':dict(cursor_kind=state.cursor_kind,cursor_uv=state.cursor_uv)}
             result={'hidden':hidden}
             if decode_action:
-                result['action']=self.action_model.compute_action_losses(hidden,[state],action_targets,valid_steps=valid_steps) if action_targets is not None else self.action_model.generate_action_chunk(hidden,[state],commit_prefix=commit_prefix,valid_steps=valid_steps,bindings=[dict(chunk_id=f'{stamp.session_epoch}:{stamp.event_seq}:action')],use_cuda_graph=None if self._auto_cuda_graph or self.graph_runner is not None else False)
+                metadata=dict(chunk_id=f'{stamp.session_epoch}:{stamp.event_seq}:action')
+                if action_motion is not None:metadata['motion']=action_motion
+                result['action']=self.action_model.compute_action_losses(hidden,[state],action_targets,valid_steps=valid_steps) if action_targets is not None else self.action_model.generate_action_chunk(hidden,[state],commit_prefix=commit_prefix,valid_steps=valid_steps,bindings=[metadata],use_cuda_graph=None if self._auto_cuda_graph or self.graph_runner is not None else False)
             if generate_talk or talk_target_ids is not None:
                 result['talk']=self.lm.readout_shared_text(hidden,talk_prompt_ids,target_ids=talk_target_ids,max_new_tokens=max_talk_bytes if generate_talk else 0,text_adapter=self.vision_adapter.adapt_text,use_cuda_graph=None if self._auto_cuda_graph or self.graph_runner is not None else False)
             return result
