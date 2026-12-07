@@ -262,6 +262,18 @@ class MultimodalSession:
             result['revision']=self.revision
             return result
 
+    def step_unified_tokens(self,tokens,stamp,readout):
+        """New fixed32-slot Vision plus gated1/3-slot context event.
+
+        The existing event owner covers central append AND all readouts, so a
+        failed readout cannot commit a partial central event.
+        """
+        if tokens.ndim!=3 or tokens.shape[0]!=1 or tokens.shape[1] not in (33,35) or tokens.shape[2]!=self.lm.cfg.center.dim:raise ValueError('unified event requires32 Vision plus1/3 mix slots')
+        def work():
+            hidden=self._append(tokens,'unified',{'has_vision':True,'has_action':True})
+            return readout(hidden)
+        return self._event(stamp,'unified',work)
+
     def _mount_leaf(self):
         if self.text_cache is None or self.text_cache.rows[0] is None: return
         def mount(old,depth):

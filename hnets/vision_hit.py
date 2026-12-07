@@ -16,8 +16,8 @@ from __future__ import annotations
 
 import math
 from contextlib import contextmanager
-from dataclasses import dataclass, replace
-from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple, Union
+from dataclasses import asdict, dataclass, replace
+from typing import Any, ClassVar, Dict, Iterator, List, Optional, Sequence, Tuple, Union
 
 import torch
 import torch.nn as nn
@@ -69,6 +69,8 @@ class VisionHiTConfig:
     grouping_bg_sink: bool = False
     grouping_dc_residual: Optional[bool] = None
 
+    allow_partial_windows: ClassVar[bool] = False
+
     def __post_init__(self) -> None:
         if type(self.grouping_bg_sink) is not bool:
             raise ValueError("grouping_bg_sink must be bool")
@@ -115,7 +117,9 @@ class VisionHiTConfig:
         grids = tuple(n // self.patch_size for n in self.img_hw)
         if any(n % 2 or n % self.window_size for n in grids):
             raise ValueError("Lv1 grids must be even and divisible by window_size")
-        if (self.grouping_mode == "fixed" or self.with_decoder) and any((n // 2) % self.window_size for n in grids):
+        if self.allow_partial_windows and self.with_decoder:
+            raise ValueError("partial windows are encoder-only")
+        if (self.grouping_mode == "fixed" or self.with_decoder) and not self.allow_partial_windows and any((n // 2) % self.window_size for n in grids):
             raise ValueError("fixed grouping or decoder requires Lv2 grids divisible by window_size")
         if self.gate_mode not in ("elem", "none"):
             raise ValueError(f"Unsupported gate_mode: {self.gate_mode}")
@@ -127,6 +131,26 @@ class VisionHiTConfig:
     def img_hw(self) -> Tuple[int, int]:
         """Normalized (height,width); retain legacy scalar img_size unchanged."""
         return (self.img_size, self.img_size) if type(self.img_size) is int else self.img_size
+
+
+@dataclass(frozen=True)
+class PartialWindowVisionHiTConfig(VisionHiTConfig):
+    """Explicit encoder-only partial-window route; legacy config schema unchanged."""
+    allow_partial_windows: ClassVar[bool] = True
+
+    def to_dict(self):
+        """Versioned new-route recipe; legacy asdict schema remains unchanged."""
+        return dict(format='vision-hit-partial-v1', config=asdict(self))
+
+
+def vision_config_from_dict(value):
+    """Load the explicit versioned recipe used by new Unified runtime metadata."""
+    if set(value) != {'format', 'config'} or value['format'] != 'vision-hit-partial-v1':
+        raise ValueError('explicit vision-hit-partial-v1 recipe required')
+    config = dict(value['config'])
+    if isinstance(config.get('img_size'), list):
+        config['img_size'] = tuple(config['img_size'])
+    return PartialWindowVisionHiTConfig(**config)
 
 
 @dataclass(frozen=True)
@@ -279,10 +303,11 @@ class WindowVisionStage(nn.Module):
     """Local window attention, optionally shifted with non-wrapping Swin masks."""
 
     def __init__(self, dim: int, n_heads: int, window_size: int = 4, ffn_mult: float = 2.667,
-                 gate_mode: str = "elem", shift_size: int = 0):
+                 gate_mode: str = "elem", shift_size: int = 0, allow_partial_windows: bool = False):
         super().__init__()
         if type(window_size) is not int or window_size < 1 or type(shift_size) is not int or not 0 <= shift_size < window_size:
             raise ValueError("require positive window_size and 0 <= shift_size < window_size")
+        self.allow_partial_windows = allow_partial_windows
         self.window_size = window_size
         self.shift_size = shift_size
         self.block = BidirectionalAttnBlock(dim, n_heads, ffn_mult=ffn_mult, gate_mode=gate_mode)
@@ -291,6 +316,8 @@ class WindowVisionStage(nn.Module):
         B, N, D = x.shape
         H, W = grid_hw
         ws = self.window_size
+        if self.allow_partial_windows and (H % ws or W % ws):
+            return self.forward_partial(x, grid_hw)
         if H * W != N or H % ws != 0 or W % ws != 0:
             raise ValueError(f"Grid ({H}, {W}) incompatible with N={N} and window_size={ws}")
         shift = self.shift_size if H >= ws and W >= ws else 0
@@ -312,6 +339,32 @@ class WindowVisionStage(nn.Module):
         y = y_win.view(B, H // ws, W // ws, ws, ws, D).permute(0, 1, 3, 2, 4, 5).reshape(B, N, D)
         if shift: y = torch.roll(y.reshape(B, H, W, D), (shift, shift), dims=(1, 2)).reshape(B, N, D)
         return y
+
+    def forward_partial(self, x: torch.Tensor, grid_hw: Tuple[int, int],
+                        valid: Optional[torch.Tensor] = None) -> torch.Tensor:
+        """Static masked padding, with no device-to-host condition or compaction."""
+        B, N, D = x.shape
+        H, W = grid_hw
+        ws = self.window_size
+        if H * W != N or self.shift_size:
+            raise ValueError("partial windows require matching nonshifted grid")
+        if valid is None and H % ws == 0 and W % ws == 0:
+            return self.forward(x, grid_hw)  # Preserve original divisible math bit-for-bit.
+        if valid is not None and (valid.shape != (B, N) or valid.dtype != torch.bool or valid.device != x.device):
+            raise ValueError("valid must be bool [B,N] on x device")
+        ph, pw = (-H) % ws, (-W) % ws
+        mask = torch.ones((B, H, W), dtype=torch.bool, device=x.device) if valid is None else valid.reshape(B, H, W)
+        x = torch.where(mask[..., None], x.reshape(B, H, W, D), 0.)
+        x = F.pad(x, (0, 0, 0, pw, 0, ph))
+        mask = F.pad(mask, (0, pw, 0, ph), value=False)
+        gh, gw = (H + ph) // ws, (W + pw) // ws
+        xw = x.reshape(B, gh, ws, gw, ws, D).permute(0, 1, 3, 2, 4, 5).reshape(-1, ws * ws, D)
+        mw = mask.reshape(B, gh, ws, gw, ws).permute(0, 1, 3, 2, 4).reshape(-1, ws * ws)
+        eye = torch.eye(ws * ws, dtype=torch.bool, device=x.device)[None, None]
+        allowed = torch.where(mw[:, None, :, None], mw[:, None, None, :], eye)
+        y = self.block(xw, attn_mask=allowed)
+        y = torch.where(mw[..., None], y, 0.)
+        return y.reshape(B, gh, gw, ws, ws, D).permute(0, 1, 3, 2, 4, 5).reshape(B, H + ph, W + pw, D)[:, :H, :W].reshape(B, N, D)
 
     def forward_masked(
         self,
@@ -783,7 +836,7 @@ class VisionHiTEncoder(StreamingGraphMixin,nn.Module):
         self.lv1_stage = WindowVisionStage(cfg.d_lv1, cfg.heads_lv1, cfg.window_size, cfg.ffn_mult, cfg.gate_mode)
         down_in_dim = cfg.d_lv1 * (4 if cfg.encoder_downsample == "pixelunshuffle" else 1)
         self.lv1_to_lv2 = nn.Sequential(RMSNorm(down_in_dim), nn.Linear(down_in_dim, cfg.d_lv2, bias=False))
-        self.lv2_stage = WindowVisionStage(cfg.d_lv2, cfg.heads_lv2, cfg.window_size, cfg.ffn_mult, cfg.gate_mode)
+        self.lv2_stage = WindowVisionStage(cfg.d_lv2, cfg.heads_lv2, cfg.window_size, cfg.ffn_mult, cfg.gate_mode, allow_partial_windows=cfg.allow_partial_windows)
         self.resampler = (FixedQueryResampler(cfg.d_lv2, cfg.d_lv3, cfg.num_slots, cfg.heads_lv3)
                           if cfg.grouping_mode == "fixed" else None)
         self.grouper = (
@@ -951,10 +1004,10 @@ class VisionHiTEncoder(StreamingGraphMixin,nn.Module):
 
         H2, W2 = Hp // 2, Wp // 2
         lv2_compatible = H2 % self.cfg.window_size == 0 and W2 % self.cfg.window_size == 0
-        if not lv2_compatible and (self.grouper is None or self.cfg.with_decoder):
+        if not lv2_compatible and not self.cfg.allow_partial_windows and (self.grouper is None or self.cfg.with_decoder):
             raise ValueError("fixed grouping or decoder requires window-compatible Lv2 cache")
         h2 = None
-        if lv2_compatible:
+        if lv2_compatible or self.cfg.allow_partial_windows:
             # Preserve existing square/compatible cache math and parameter shapes.
             h2, H2, W2 = self._downsample_lv1(h1, Hp, Wp)
             pos2 = make_2d_sincos_pos_embed(H2, W2, self.cfg.d_lv2, h2.device, h2.dtype)
