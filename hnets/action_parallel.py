@@ -240,6 +240,7 @@ class ParallelActionTrajectoryDecoder(nn.Module):
         )
 
     def pack_states(self,states,dev,dtype):
+        if any(getattr(s,'action_format','action-v1')!='action-v1' for s in states):raise ValueError('v1 S16 decoder cannot consume action-v2; Step B head required')
         return (torch.tensor([s.held for s in states],device=dev,dtype=torch.bool),
                 torch.tensor([s.owned for s in states],device=dev,dtype=torch.bool),
                 torch.tensor([s.pending_tap for s in states],device=dev,dtype=torch.bool),

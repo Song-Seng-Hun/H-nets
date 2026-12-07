@@ -133,6 +133,7 @@ class ActionStateEncoder(nn.Module):
         dev=self.ACTION_PAD.device; dtype=self.ACTION_PAD.dtype
         cursor=[]; hands=[]; history=[]; profiles=[]; kinds=[]
         for s in states:
+            if getattr(s,'action_format','action-v1')!='action-v1':raise ValueError('v1 ActionHNet cannot consume action-v2; Step B head required')
             if s.profile not in self.cfg.profiles: raise ValueError('unregistered action profile')
             uv=s.cursor_uv if s.cursor_position_valid else (0.,0.)
             cursor.append((*uv,float(s.cursor_visible),float(s.cursor_position_valid),float(s.cursor_kind=='predicted'),s.width/256,s.height/256))

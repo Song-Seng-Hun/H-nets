@@ -9,7 +9,7 @@ import json
 import math
 from collections import OrderedDict
 from dataclasses import asdict, dataclass, field
-from typing import Any, Optional, Tuple
+from typing import Any, Optional, Tuple, ClassVar
 
 SCHEMA = 'action-v1'
 PROFILE = 'synthetic-ui-v1'
@@ -68,6 +68,7 @@ MOTION = MotionCodebook()
 
 @dataclass(frozen=True)
 class ActionState:
+    _n_channels: ClassVar[int] = 63
     cursor_visible: bool = True
     cursor_position_valid: bool = True
     cursor_uv: Tuple[float,float] = (.5,.5)
@@ -89,8 +90,8 @@ class ActionState:
     def __post_init__(self):
         for name in ('held','pending_tap','owned','supported'):
             values=getattr(self,name)
-            if not isinstance(values,tuple) or len(values)!=63 or any(type(x) is not bool for x in values):
-                raise ValueError(name+' must contain 63 booleans')
+            if not isinstance(values,tuple) or len(values)!=self._n_channels or any(type(x) is not bool for x in values):
+                raise ValueError(name+f' must contain {self._n_channels} booleans')
         if any(p and not h for p,h in zip(self.pending_tap,self.held)):
             raise ValueError('pending tap must be held')
         if any(o and not h for o,h in zip(self.owned,self.held)):
@@ -109,6 +110,8 @@ class ActionState:
 
 @dataclass(frozen=True)
 class ActionStep:
+    _n_channels: ClassVar[int] = 63
+    _continuous: ClassVar[bool] = False
     step_id: str
     offset_ms: int
     dx: int = ZERO
@@ -121,12 +124,17 @@ class ActionStep:
     def __post_init__(self):
         if not self.step_id or type(self.offset_ms) is not int or self.offset_ms<0:
             raise ValueError('invalid step identity/time')
-        MOTION.decode(self.dx); MOTION.decode(self.dy)
-        if not isinstance(self.commands,tuple) or len(self.commands)!=63 or any(type(c) is not int or c not in range(4) for c in self.commands):
-            raise ValueError('63 four-way commands required')
+        if self._continuous:
+            if any(type(v) not in (int,float) or not math.isfinite(v) for v in (self.dx,self.dy)):
+                raise ValueError('finite continuous dx/dy required')
+        else:
+            MOTION.decode(self.dx); MOTION.decode(self.dy)
+        if not isinstance(self.commands,tuple) or len(self.commands)!=self._n_channels or any(type(c) is not int or c not in range(4) for c in self.commands):
+            raise ValueError(f'{self._n_channels} four-way commands required')
         if type(self.wheel_y) is not int or self.wheel_y not in (-1,0,1) or self.kind not in KINDS:
             raise ValueError('invalid wheel/kind')
-        active=self.dx!=ZERO or self.dy!=ZERO or any(self.commands) or self.wheel_y!=0
+        neutral=0 if self._continuous else ZERO
+        active=self.dx!=neutral or self.dy!=neutral or any(self.commands) or self.wheel_y!=0
         if self.kind!='STATE' and (active or self.text is not None):
             raise ValueError('special kind cannot contain actions')
         if self.text is not None:
@@ -138,6 +146,8 @@ class ActionStep:
 
 @dataclass(frozen=True)
 class ActionChunk:
+    _schema: ClassVar[str] = SCHEMA
+    _step_type: ClassVar[type] = ActionStep
     chunk_id: str
     steps: Tuple[ActionStep,...]
     commit_prefix: int
@@ -151,9 +161,9 @@ class ActionChunk:
     schema: str = SCHEMA
 
     def __post_init__(self):
-        if self.schema!=SCHEMA or not all(isinstance(x,str) and x for x in (self.chunk_id,self.source,self.target,self.obs_id,self.profile)):
+        if self.schema!=self._schema or not all(isinstance(x,str) and x for x in (self.chunk_id,self.source,self.target,self.obs_id,self.profile)):
             raise ValueError('unknown schema / empty binding')
-        if not isinstance(self.steps,tuple) or not all(isinstance(s,ActionStep) for s in self.steps):
+        if not isinstance(self.steps,tuple) or not all(type(s) is self._step_type for s in self.steps):
             raise ValueError('steps must be an immutable ActionStep tuple')
         if not 1<=len(self.steps)<=8 or type(self.commit_prefix) is not int or not 1<=self.commit_prefix<=len(self.steps):
             raise ValueError('require 1 <= K <= H <= 8')
@@ -172,13 +182,17 @@ def encode_chunk(chunk: ActionChunk) -> str:
 
 def decode_chunk(payload: str) -> ActionChunk:
     obj=json.loads(payload)
-    if not isinstance(obj,dict) or set(obj)!=set(ActionChunk.__dataclass_fields__):
+    if isinstance(obj,dict) and obj.get('action_format')=='action-v2':
+        from .action_v2 import decode_v2_chunk
+        return decode_v2_chunk(payload)
+    from dataclasses import fields
+    if not isinstance(obj,dict) or set(obj)!={f.name for f in fields(ActionChunk)}:
         raise ValueError('unknown/missing chunk fields')
     if not isinstance(obj['steps'],list):
         raise ValueError('steps must be an array')
     steps=[]
     for item in obj['steps']:
-        if not isinstance(item,dict) or set(item)!=set(ActionStep.__dataclass_fields__):
+        if not isinstance(item,dict) or set(item)!={f.name for f in fields(ActionStep)}:
             raise ValueError('unknown/missing step fields')
         item=dict(item)
         if not isinstance(item['commands'],list): raise ValueError('commands must be an array')
@@ -203,11 +217,19 @@ class VirtualExecutor:
     Normal submit replaces policy suffix only; cleanup is a separate lifetime.
     """
     def __init__(self, *, state: Optional[ActionState]=None, source='screen',target='ui',obs_id='f0',
-                 profile=PROFILE,lease_until_ms=1000,pulse_ms=40,allowed=TRUES,text_focus=False):
-        if not 30<=pulse_ms<=50 or lease_until_ms<=0 or len(allowed)!=63:
+                 profile=PROFILE,lease_until_ms=1000,pulse_ms=40,allowed=TRUES,text_focus=False,_contract=None):
+        if not 30<=pulse_ms<=50 or lease_until_ms<=0 or len(allowed)!=(63 if _contract is None else len(_contract.channels)):
             raise ValueError('invalid executor profile')
         state=state or ActionState()
         if state.profile!=profile: raise ValueError('state/executor profile mismatch')
+        expected_state=ActionState if _contract is None else _contract.state_type
+        if type(state) is not expected_state:raise ValueError('executor/state action format mismatch')
+        self.channels=CHANNELS if _contract is None else _contract.channels
+        self.modifiers=MODIFIERS if _contract is None else _contract.modifiers
+        self.state_type=ActionState if _contract is None else _contract.state_type
+        self.motion_decode=MOTION.decode if _contract is None else _contract.motion_decode
+        self.action_format='action-v1' if _contract is None else 'action-v2'
+        self.contract=_contract
         self.source,self.target,self.obs_id,self.profile=source,target,obs_id,profile
         self.lease_until_ms,self.pulse_ms=lease_until_ms,pulse_ms
         self.now_ms=0
@@ -220,12 +242,15 @@ class VirtualExecutor:
         self.history=[]
         self._queue=[]
         self._pending={}
-        self._generation=[0]*63
+        self._generation=[0]*len(self.channels)
         self._deferred_ups=set()
         self._seen=OrderedDict()
         self._closed=False
 
     def _binding(self, chunk):
+        if getattr(chunk,'action_format','action-v1')!=self.action_format:
+            raise ActionConflict('executor action format mismatch')
+        if self.contract is not None:self.contract.validate(chunk)
         if (chunk.source,chunk.target,chunk.obs_id,chunk.profile)!=(self.source,self.target,self.obs_id,self.profile):
             raise ActionConflict('stale source/target/observation/profile')
         if self._closed or chunk.lease_until_ms>self.lease_until_ms or self.now_ms>=chunk.lease_until_ms:
@@ -239,7 +264,7 @@ class VirtualExecutor:
         self._queue=[(chunk.start_ms+s.offset_ms,chunk,s) for s in chunk.steps[:chunk.commit_prefix]]
 
     def _event(self, kind, index=None, value=None, sid=''):
-        self.history.append(Event(self.now_ms,kind,'' if index is None else CHANNELS[index],value,sid))
+        self.history.append(Event(self.now_ms,kind,'' if index is None else self.channels[index],value,sid))
 
     def snapshot(self, **observed_metadata):
         """Virtual key state only; caller supplies any observed cursor metadata.
@@ -247,8 +272,8 @@ class VirtualExecutor:
         Pending deadlines remain owned by this executor. To compile a successor
         from this snapshot, pass this same executor, not a fresh instance.
         """
-        return ActionState(held=tuple(self.held),owned=tuple(self.owned),
-            pending_tap=tuple(i in self._pending for i in range(63)),
+        return self.state_type(held=tuple(self.held),owned=tuple(self.owned),
+            pending_tap=tuple(i in self._pending for i in range(len(self.channels))),
             supported=self.allowed,profile=self.profile,text_focus=self.text_focus,
             ime_preedit=self.ime_preedit,**observed_metadata)
 
@@ -261,7 +286,7 @@ class VirtualExecutor:
 
     def _release_all_owned(self):
         # Release keys before their modifiers; never release foreign physical holds.
-        for i in tuple(i for i in range(63) if i not in MODIFIERS)+MODIFIERS:
+        for i in tuple(i for i in range(len(self.channels)) if i not in self.modifiers)+self.modifiers:
             self._release(i)
         self._deferred_ups.clear()
 
@@ -290,30 +315,30 @@ class VirtualExecutor:
         else:
             # Preflight the entire step before applying even the first down.
             for i,c in enumerate(step.commands):
-                if c and not self.allowed[i]: raise ActionConflict('unsupported channel: '+CHANNELS[i])
-                if c==3 and self.held[i]: raise ActionConflict('click requires released channel: '+CHANNELS[i])
-                if c==1 and i in self._pending: raise ActionConflict('tap pending: '+CHANNELS[i])
+                if c and not self.allowed[i]: raise ActionConflict('unsupported channel: '+self.channels[i])
+                if c==3 and self.held[i]: raise ActionConflict('click requires released channel: '+self.channels[i])
+                if c==1 and i in self._pending: raise ActionConflict('tap pending: '+self.channels[i])
                 if c in (1,3) and i in self._deferred_ups: raise ActionConflict('modifier release pending')
                 if c==2 and self.held[i] and not self.owned[i]: raise ActionConflict('cannot release foreign hold')
             if step.text is not None:
-                if not self.text_focus or self.ime_preedit or any(self.held[i] for i in MODIFIERS):
+                if not self.text_focus or self.ime_preedit or any(self.held[i] for i in self.modifiers):
                     raise ActionConflict('TEXT_COMMIT requires focus, no preedit/modifier')
                 self._event('text',value=step.text,sid=step.step_id)
             else:
                 down=[i for i,c in enumerate(step.commands) if c==1 and not self.held[i]]
-                for i in sorted(down,key=lambda i:(i not in MODIFIERS,i)):
+                for i in sorted(down,key=lambda i:(i not in self.modifiers,i)):
                     self.held[i]=True; self.owned[i]=True; self._event('down',i,sid=step.step_id)
-                dx,dy=MOTION.decode(step.dx),MOTION.decode(step.dy)
+                dx,dy=self.motion_decode(step.dx),self.motion_decode(step.dy)
                 if dx or dy: self._event('move',value=(dx,dy),sid=step.step_id)
                 if step.wheel_y: self._event('wheel',value=step.wheel_y,sid=step.step_id)
                 taps=[i for i,c in enumerate(step.commands) if c==3]
                 for i in taps:
                     self._generation[i]+=1
                     self.held[i]=True; self.owned[i]=True; self._event('down',i,sid=step.step_id)
-                    mods=tuple(m for m in MODIFIERS if self.held[m])
+                    mods=tuple(m for m in self.modifiers if self.held[m])
                     self._pending[i]=(self.now_ms+self.pulse_ms,self._generation[i],mods)
-                for i in sorted((i for i,c in enumerate(step.commands) if c==2),key=lambda i:(i in MODIFIERS,i)):
-                    if i in MODIFIERS and any(i in p[2] for p in self._pending.values()):
+                for i in sorted((i for i,c in enumerate(step.commands) if c==2),key=lambda i:(i in self.modifiers,i)):
+                    if i in self.modifiers and any(i in p[2] for p in self._pending.values()):
                         self._deferred_ups.add(i)
                     else: self._release(i)
         self._seen[identity]=True
@@ -335,7 +360,7 @@ class VirtualExecutor:
             if self._queue and self._queue[0][0]==when:
                 _,chunk,step=self._queue.pop(0)
                 taps=[i for i,c in enumerate(step.commands) if c==3]
-                if len(taps)>1 and any(i in MODIFIERS for i in taps):
+                if len(taps)>1 and any(i in self.modifiers for i in taps):
                     self._queue=[]
                     raise ActionConflict('ambiguous modifier tap chord')
                 # Exceptions preserve cleanup/holds but discard unexecuted policy.
@@ -366,10 +391,15 @@ class RawCompilation:
     unsupported: Tuple[Tuple[int,str],...]
 
 
-def compile_raw_events(events, *, step_ms=50, initial_held=FALSES) -> RawCompilation:
+def compile_raw_events(events, *, step_ms=50, initial_held=FALSES, _contract=None) -> RawCompilation:
     """Loss-aware label compiler: preserve raw order; report unrepresentable bins."""
+    channels=CHANNELS if _contract is None else _contract.channels
+    modifiers=MODIFIERS if _contract is None else _contract.modifiers
+    step_type=ActionStep if _contract is None else _contract.step_type
+    neutral=ZERO if _contract is None else 0.0
+    quantize=MOTION.quantize if _contract is None else _contract.motion_encode
     raw=tuple(events)
-    if step_ms<1 or len(initial_held)!=63 or any(e.time_ms<0 for e in raw):
+    if step_ms<1 or len(initial_held)!=len(channels) or any(e.time_ms<0 for e in raw):
         raise ValueError('invalid raw clock/state')
     if [e.time_ms for e in raw]!=sorted(e.time_ms for e in raw):
         raise ValueError('raw events must already be time ordered')
@@ -377,14 +407,14 @@ def compile_raw_events(events, *, step_ms=50, initial_held=FALSES) -> RawCompila
     for e in raw: groups.setdefault(e.time_ms//step_ms,[]).append(e)
     steps=[]; unsupported=[]; held=list(initial_held)
     for slot,group in groups.items():
-        cmds=[0]*63; reason=''; dx=dy=ZERO; wheel=0; text=None
+        cmds=[0]*len(channels); reason=''; dx=dy=neutral; wheel=0; text=None
         kinds={e.kind for e in group}
         if not kinds<= {'down','up','move','wheel','text'}:
             reason='unsupported raw kind'
         for name in {e.channel for e in group if e.kind in ('down','up')}:
-            if name not in CHANNELS:
+            if name not in channels:
                 reason='unsupported raw channel'; continue
-            i=CHANNELS.index(name); seq=[e.kind for e in group if e.channel==name and e.kind in ('down','up')]
+            i=channels.index(name); seq=[e.kind for e in group if e.channel==name and e.kind in ('down','up')]
             if seq==['down','up'] and not held[i]: cmds[i]=3
             elif seq==['down'] and not held[i]: cmds[i]=1
             elif seq==['down']: reason='auto-repeat/redundant down is not a state transition'
@@ -395,7 +425,7 @@ def compile_raw_events(events, *, step_ms=50, initial_held=FALSES) -> RawCompila
         texts=[e.value for e in group if e.kind=='text']
         if len(moves)>1 or len(wheels)>1 or len(texts)>1:
             reason='multiple motion/wheel/text events require split'
-        if moves: dx,dy=(MOTION.quantize(x) for x in moves[0].value)
+        if moves: dx,dy=(quantize(x) for x in moves[0].value)
         if wheels:
             wheel=wheels[0]
             if type(wheel) is not int or wheel not in (-1,0,1): reason='non-detent wheel requires split'
@@ -404,21 +434,21 @@ def compile_raw_events(events, *, step_ms=50, initial_held=FALSES) -> RawCompila
         ranks=[]
         for e in group:
             if e.kind=='down':
-                i=CHANNELS.index(e.channel) if e.channel in CHANNELS else -1
-                ranks.append(4 if i>=0 and cmds[i]==3 else (0 if i in MODIFIERS else 1))
+                i=channels.index(e.channel) if e.channel in channels else -1
+                ranks.append(4 if i>=0 and cmds[i]==3 else (0 if i in modifiers else 1))
             elif e.kind=='move': ranks.append(2)
             elif e.kind in ('wheel','text'): ranks.append(3)
-            elif e.kind=='up': ranks.append(6 if e.channel in [CHANNELS[i] for i in MODIFIERS] else 5)
+            elif e.kind=='up': ranks.append(6 if e.channel in [channels[i] for i in modifiers] else 5)
         if ranks!=sorted(ranks): reason='raw order differs from canonical micro-step order'
-        if sum(c==3 for c in cmds)>1 and any(cmds[i]==3 for i in MODIFIERS):
+        if sum(c==3 for c in cmds)>1 and any(cmds[i]==3 for i in modifiers):
             reason='ambiguous modifier tap chord'
         if text is not None and (moves or wheels or any(cmds)): reason='text/physical conflict'
         if reason:
             unsupported.append((slot,reason))
         else:
-            steps.append(ActionStep(str(slot),slot*step_ms,dx,dy,tuple(cmds),wheel,text))
+            steps.append(step_type(str(slot),slot*step_ms,dx,dy,tuple(cmds),wheel,text))
         # Raw state persists even across an unsupported label interval.
         for e in group:
-            if e.channel in CHANNELS and e.kind in ('down','up'):
-                held[CHANNELS.index(e.channel)]=e.kind=='down'
+            if e.channel in channels and e.kind in ('down','up'):
+                held[channels.index(e.channel)]=e.kind=='down'
     return RawCompilation(raw,tuple(steps),tuple(unsupported))
