@@ -270,3 +270,19 @@ not an unconditional speed or tail-latency guarantee. Observed median prewarm
 cost increased from 2.379s to 2.547s; keep cold/prewarm costs separate.
 The existing auto path retains this equivalent warmed full-window replay for
 the measured median benefit. `use_cuda_graph=False` selects native execution.
+
+
+## Production timing environment
+
+`CUDA_LAUNCH_BLOCKING=1` is a diagnostic synchronization mode. A latency result
+measured with `CUDA_LAUNCH_BLOCKING=0` requires that value in the GPU model
+process before Torch/CUDA initialization. Record the actual child value with
+benchmark results; changing a benchmark child's environment does not change
+existing user/machine settings or a running deployment. The all-four-fresh
+benchmark still executes every temporal frame, all Vision slots and the center.
+
+Use an explicit process-local environment when normal asynchronous execution
+is intended. No global setting, automatic launcher hook, extra model flag or
+state-packing implementation is installed by this change. The earlier inherited
+debug-mode failed timing remains a separate result; it is not relabeled passing.
+See leGamer's runtime documentation for a child-only launch example.
