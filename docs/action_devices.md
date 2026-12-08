@@ -89,3 +89,17 @@ mode. The coordinator-owned OuterActionSession is the sole decode owner during
 pair use; do not alternate it with direct policy.predict_chunk. Its state and
 the policy bundle are not a shared continuous inference state; a production
 caller must integrate one state owner before combining those entry points.
+
+## Action-v3 wide motion
+
+`ActionHNetV3Config.motion_axis_range=(256.,256.)` and
+`anchor_layout='uniform9'` preserve the81-anchor default,32px residual and legacy
+state_dict keys/shapes. Per-axis normalization uses the declared range.
+`anchor_layout='multiscale13'` uses169 anchors, with normalized knots
+0, ±1/24, ±1/8, ±1/4, ±5/12, ±2/3, ±1. For range768 these are
+0, ±32, ±96, ±192, ±320, ±512, ±768. Derived nonpersistent `anchor_half`
+buffers bound residuals using the larger adjacent half-cell, rounded outward
+for the nonuniform grid to avoid FP32 coverage gaps. Motion clamps per axis;
+materialize requires an exact matching MotionSpec, including the state profile.
+The pen wrapper exposes the same half-cell buffer for its shared mouse loss.
+Wide-head weights have different shapes and need training; no silent migration.

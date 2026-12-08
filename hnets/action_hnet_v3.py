@@ -1,5 +1,6 @@
 """Causal 384/768/1024 action H-Net. Model v3; existing v2 wire carrier."""
 from dataclasses import dataclass
+import math
 import torch
 from torch import nn
 from torch.nn import functional as F
@@ -21,7 +22,11 @@ class ActionHNetV3Config:
     dec_layers:tuple=(1,1)
     head_dim:int=64
     step_ms:int=50
+    motion_axis_range:tuple=(256.0,256.0)
+    anchor_layout:str="uniform9"
     def __post_init__(self):
+        if not isinstance(self.motion_axis_range,tuple) or len(self.motion_axis_range)!=2 or any(type(v) not in (int,float) or not math.isfinite(v) or not 0<v<=2**20 for v in self.motion_axis_range):raise ValueError('positive finite MotionSpec axis ranges required')
+        if self.anchor_layout not in ('uniform9','multiscale13'):raise ValueError('unknown anchor layout')
         if any(type(d) is not int or d<1 or d%self.head_dim for d in (self.d_lv1,self.d_lv2,self.d_lv3)):raise ValueError('positive head-aligned hierarchy dimensions required')
         if self.enc_layers not in ((1,1),(2,2)) or self.dec_layers not in ((1,1),(2,2)) or self.step_ms!=50:raise ValueError('v3 supports declared1+1/2+2 depth and50ms microsteps')
 
@@ -33,10 +38,20 @@ class ActionHNetV3(StreamingGraphMixin,nn.Module):
         super().__init__();self.cfg=cfg or ActionHNetV3Config();c=self.cfg
         self.input_proj=nn.Linear(687+len(KINDS),c.d_lv1);self.input_norm=RMSNorm(c.d_lv1)
         self.levels=nn.ModuleList(CausalLevel(d,u,e,f,c.head_dim) for d,u,e,f in zip((c.d_lv1,c.d_lv2),(c.d_lv2,c.d_lv3),c.enc_layers,c.dec_layers))
-        self.xy_head=nn.Linear(c.d_lv1,81);self.anchor_embedding=nn.Embedding(81,32)
+        count=81 if c.anchor_layout=='uniform9' else 169
+        self.xy_head=nn.Linear(c.d_lv1,count);self.anchor_embedding=nn.Embedding(count,32)
         self.residual_head=nn.Linear(c.d_lv1+32,2);self.channel_head=nn.Linear(c.d_lv1,448);self.wheel_head=nn.Linear(c.d_lv1,3)
-        axis=torch.arange(-256,257,64,dtype=torch.float32);x,y=torch.meshgrid(axis,axis,indexing='ij')
+        axis=torch.linspace(-1,1,9) if c.anchor_layout=='uniform9' else torch.tensor([-1.,-2/3,-5/12,-1/4,-1/8,-1/24,0.,1/24,1/8,1/4,5/12,2/3,1.])
+        rx,ry=c.motion_axis_range;x,y=torch.meshgrid(axis*rx,axis*ry,indexing='ij')
         self.register_buffer('anchors',torch.stack((x.flatten(),y.flatten()),-1))
+        def cell_half(knots):
+            gaps=knots.diff()/2
+            half=torch.maximum(torch.cat((gaps[:1],gaps)),torch.cat((gaps,gaps[-1:])))
+            return torch.nextafter(half,torch.full_like(half,float('inf'))) if c.anchor_layout=='multiscale13' else half
+        hx,hy=torch.meshgrid(cell_half(axis*rx),cell_half(axis*ry),indexing='ij')
+        # Derived buffers stay out of legacy checkpoints; no new RNG draws.
+        self.register_buffer('anchor_half',torch.stack((hx.flatten(),hy.flatten()),-1),persistent=False)
+        self.register_buffer('axis_range',torch.tensor((rx,ry)),persistent=False)
         self.register_buffer('modifiers',torch.tensor(MODIFIERS_V2),persistent=False)
         self.register_buffer('ordinary',torch.tensor([i for i in range(112) if i not in MODIFIERS_V2]),persistent=False)
 
@@ -47,12 +62,12 @@ class ActionHNetV3(StreamingGraphMixin,nn.Module):
 
     def pack(self,states,committed_steps):
         if len(states)!=len(committed_steps) or not states or any(type(s) is not ActionStateV2 for s in states) or any(type(s) is not ActionStepV2 for s in committed_steps):raise ValueError('explicit v2 state and committed past microstep required')
-        rows=[]
+        rows=[];rx,ry=self.cfg.motion_axis_range
         for s,a in zip(states,committed_steps):
             uv=s.cursor_uv if s.cursor_position_valid else (0.,0.)
-            cursor=(*uv,float(s.cursor_visible),float(s.cursor_position_valid),float(s.cursor_kind=='predicted'),s.width/256,s.height/256)
+            cursor=(*uv,float(s.cursor_visible),float(s.cursor_position_valid),float(s.cursor_kind=='predicted'),s.width/rx,s.height/ry)
             commands=[float(v==k) for v in a.commands for k in range(4)]
-            rows.append((*s.held,*s.pending_tap,*cursor,s.last_executed[0]/256,s.last_executed[1]/256,s.last_executed[2],min(s.dt,10.)/10.,float(s.profile=='game_raw_counts'),*(float(s.kind==kind) for kind in KINDS),*commands,a.dx/256,a.dy/256,float(a.wheel_y)))
+            rows.append((*s.held,*s.pending_tap,*cursor,s.last_executed[0]/rx,s.last_executed[1]/ry,s.last_executed[2],min(s.dt,10.)/10.,float(s.profile=='game_raw_counts'),*(float(s.kind==kind) for kind in KINDS),*commands,a.dx/rx,a.dy/ry,float(a.wheel_y)))
         p=self.input_proj.weight;features=torch.tensor(rows,device=p.device,dtype=p.dtype).unsqueeze(1)
         legal=V2TrajectoryDecoder.pack_states(self,states,p.device,p.dtype)
         return features,legal
@@ -71,7 +86,9 @@ class ActionHNetV3(StreamingGraphMixin,nn.Module):
             h=h+self.levels[0].down_proj(self.levels[1].down_proj(fresh))
         coarse=self.xy_head(h);anchor=coarse.argmax(-1)
         residual=self.residual_head(torch.cat((h,self.anchor_embedding(anchor)),-1))
-        motion=(self.anchors[anchor]+residual.float().clamp(-32,32)).clamp(-256,256)
+        half=self.anchor_half[anchor]
+        bounded=torch.maximum(torch.minimum(residual.float(),half),-half)
+        motion=torch.maximum(torch.minimum(self.anchors[anchor]+bounded,self.axis_range),-self.axis_range)
         raw=self.channel_head(h).reshape(h.size(0),112,4);wheel=self.wheel_head(h)
         held,pending,owned,supported,*_=legal
         feasible=torch.ones_like(raw,dtype=torch.bool)
@@ -102,6 +119,6 @@ class ActionHNetV3(StreamingGraphMixin,nn.Module):
 
     def materialize(self,out,states,*,motion=None,chunk_id='v3'):
         motion=motion or MotionSpec()
-        if tuple(motion.axis_range)!=(256.,256.) or any(s.profile!=motion.profile for s in states):raise ValueError('explicit matching v2 MotionSpec required')
+        if tuple(motion.axis_range)!=tuple(self.cfg.motion_axis_range) or any(s.profile!=motion.profile for s in states):raise ValueError('explicit matching v2 MotionSpec required')
         rows=torch.cat((out['motion'][:,0],out['wheel'].unsqueeze(-1),out['commands']),-1).detach().cpu().tolist()
         return [ActionChunkV2(f'{chunk_id}:{i}',(ActionStepV2(step_id=f'{i}:0',offset_ms=0,dx=r[0],dy=r[1],wheel_y=int(r[2]),commands=tuple(map(int,r[3:]))),),1,profile=s.profile,motion=motion,capabilities=s.supported) for i,(r,s) in enumerate(zip(rows,states))]

@@ -28,6 +28,8 @@ class PenActionAdapter(nn.Module):
     @property
     def anchors(self):return self.base.anchors
     @property
+    def anchor_half(self):return self.base.anchor_half
+    @property
     def residual_head(self):return self.base.residual_head
     @property
     def anchor_embedding(self):return self.base.anchor_embedding
