@@ -109,3 +109,56 @@ Eight matched parity-panel warm observations/mode favored graph medians
 Source video is synthetic, modules are untrained and neither mode is a50ms
 latency-qualified deployment. This cohort is not a controlled isolation of
 resolution cost against the historical cohort's different recorded input.
+
+
+## Causal output chunks and silent ticks
+
+`UnifiedPlatonModel` now defaults to `central_every_n_ticks=2` (100ms),
+`action_chunk_horizon=4`, `text_chunk_bytes=1`, `audio_flow_steps=8`.
+Cadence1/2/4 is explicit; cadence1, text1, Flow8 and `emit_text=True` retain the
+previous one-tick output/state fields exactly. New cadence metadata is additive.
+Geometry, dimensions, complete Vision prefix and checkpoint parameters stay fixed.
+
+Every50ms call processes fresh temporal4 Vision, committed Action and source
+Audio/Text. On scheduled, explicit `boundary=True`, reset or exhausted-horizon
+wakeups, the existing central owner appends all33/35 tokens. Other calls are owned
+`unified_outer` events: central state/count do not advance; cached central memory
+and the full current prefix/mix condition the lightweight readouts. No input waits
+for the next wakeup. No raw future observations are consumed by a forecast.
+
+Action uses the brief's fresh-outer alternative: the logical horizon unfolds one
+new causal microstep per50ms with current observations, rather than a blind queue
+of four predicted actions. Horizon4 bounds context reuse; an earlier central
+wakeup overwrites the context and resets offset. `action_chunk_id`, offset and
+horizon identify that logical stream; no four-future-proposal claim is made.
+To keep fresh Vision effective even when a router does not emit a new boundary,
+chunked Action heads receive a parameter-free full-current-context attention
+residual through their existing down-projections. Cadence1 omits that adaptation.
+Capability/ownership masks remain legal-decode authority and proposed actions
+never enter committed history automatically. This adaptation needs training.
+
+`emit_text` is an explicit host bool. With `text_valid=False, emit_text=False`,
+both Text input and output are bypassed and their caches/previous byte are frozen.
+Use a host bool (or one-element CPU bool tensor) for that static fast arm. CUDA
+mask tensors retain graph-safe masked input execution without a host scalar read.
+An active talk call emits1..4 sequential AR bytes; each selected byte becomes the
+next byte's input. `text_ids`/`text_logits` have zero-length byte axes when silent.
+Text source ingestion and generated talk have independent caches.
+
+Audio source ingestion still processes5 causal10ms rows each tick. On wakeups,
+the existing full-hierarchy AR decoder forecasts N50ms slices (100/200ms for N2/4)
+with continuous frontend/router/dechunk caches. `audio_chunk` is the new complete
+forecast on wakeups; `audio` is the current50ms slice on every tick. Consume the
+current slice once; do not enqueue both fields as duplicate audio. Per-slice talk
+cache checkpoints are retained, and only the elapsed slice commits. An early
+boundary replaces future forecast slices from the last committed cache, while
+fresh listener state remains current. This proves cache/time continuity, not
+trained acoustics, absence of audible pops or a vocoder-quality guarantee.
+
+Distinct explicit noise can use `[1,N,3,160]`; legacy `[1,3,160]` broadcasts the
+supplied noise across forecast slices (no claim of independent future draws).
+Flow8 remains reference; `audio_flow_steps=4` is an explicit speed diagnostic,
+not a quality-equivalent promotion. Graph arms use fixed configuration shapes;
+scheduling/silence/boundary choices are host API flags outside capture. New
+state, pending proposals and event revisions commit only after all readouts
+succeed. Reset discards cached context/proposals and reinitializes all streams.

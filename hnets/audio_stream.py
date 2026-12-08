@@ -13,10 +13,12 @@ from .fixed_hierarchy import level_state,encode_hierarchy,decode_hierarchy,memor
 
 
 class AudioARStream(StreamingGraphMixin,nn.Module):
-    def __init__(self,*,dims=(384,768,1024)):
+    def __init__(self,*,dims=(384,768,1024),flow_steps=8):
         super().__init__()
+        if type(flow_steps) is not int or flow_steps not in (4,8):raise ValueError('Flow8reference or explicit Flow4diagnostic required')
+        self.flow_steps=flow_steps
         self.core=AudioHNet(AudioHNetConfig(d_lv1=dims[0],d_lv2=dims[1],d_lv3=dims[2]))
-        self.register_buffer('flow_times',torch.arange(8,dtype=torch.float32)/8,persistent=False)
+        self.register_buffer('flow_times',torch.arange(flow_steps,dtype=torch.float32)/flow_steps,persistent=False)
 
     @property
     def levels(self):
@@ -80,9 +82,9 @@ class AudioARStream(StreamingGraphMixin,nn.Module):
             z,_,tickets,hierarchy=encode_hierarchy(levels,x,hierarchy,v)
             cond,hierarchy=decode_hierarchy(levels,memory_context(z,memory),tickets,hierarchy)
             sample=noise[:,i:i+1].to(cond.dtype)
-            for j in range(8):
+            for j in range(self.flow_steps):
                 t=self.flow_times[j].to(cond.dtype).expand(1,1)
-                sample=sample+.125*self.core.decoder.flow_head.predict_velocity(sample,t,cond)
+                sample=sample+(1/self.flow_steps)*self.core.decoder.flow_head.predict_velocity(sample,t,cond)
             patch=sample.reshape(1,2,80).float()
             previous=torch.where(active[:,None,None],patch,previous)
             outputs.append(patch*active[:,None,None].to(patch.dtype));masks.append(active)
@@ -92,3 +94,17 @@ class AudioARStream(StreamingGraphMixin,nn.Module):
 
     def readout_tick(self,memory,state,noise,*,use_cuda_graph=None):
         return self._run_stream_graph('audio_full_readout',self._readout_tick,(memory,state,noise),use_cuda_graph)
+
+
+    def _readout_chunk(self,memory,state,noise):
+        # Fixed caller-chosen horizon; no nested graph dispatch or state mutation.
+        rows=[];checkpoints=[]
+        for i in range(noise.shape[1]):
+            row,state=self._readout_tick(memory,state,noise[:,i])
+            rows.append(row);checkpoints.append(state)
+        return {key:torch.stack([row[key] for row in rows],1) for key in rows[0]},tuple(checkpoints)
+
+    def readout_chunk(self,memory,state,noise,*,use_cuda_graph=None):
+        """N*50ms causal forecast with per-tick cache checkpoints for replacement."""
+        if noise.ndim!=4 or noise.shape[0]!=1 or noise.shape[1] not in (1,2,4) or noise.shape[2:]!=(3,160):raise ValueError('audio chunk requires explicit[1,N,3,160]noise,N1/2/4')
+        return self._run_stream_graph('audio_full_chunk',self._readout_chunk,(memory,state,noise),use_cuda_graph)

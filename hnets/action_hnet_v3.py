@@ -64,8 +64,11 @@ class ActionHNetV3(StreamingGraphMixin,nn.Module):
     def encode_step(self,features,state,valid,*,use_cuda_graph=None):
         return self._run_stream_graph('v3_encode',self._encode,(features,state,valid),use_cuda_graph)
 
-    def _readout(self,memory,z,tickets,state,legal):
+    def _readout(self,memory,z,tickets,state,legal,fresh_memory=None):
         h,new=decode_hierarchy(self.levels,memory_context(z,memory),tickets,state)
+        if fresh_memory is not None:
+            fresh=memory_context(z,fresh_memory)-z
+            h=h+self.levels[0].down_proj(self.levels[1].down_proj(fresh))
         coarse=self.xy_head(h);anchor=coarse.argmax(-1)
         residual=self.residual_head(torch.cat((h,self.anchor_embedding(anchor)),-1))
         motion=(self.anchors[anchor]+residual.float().clamp(-32,32)).clamp(-256,256)
@@ -86,8 +89,8 @@ class ActionHNetV3(StreamingGraphMixin,nn.Module):
                     feasible=feasible,commands=commands,motion=motion,wheel_logits=wheel,
                     wheel=torch.where(active,wheel[:,0].argmax(-1)-1,0)),new
 
-    def readout_step(self,memory,z,tickets,state,legal,*,use_cuda_graph=None):
-        return self._run_stream_graph('v3_readout',self._readout,(memory,z,tickets,state,legal),use_cuda_graph)
+    def readout_step(self,memory,z,tickets,state,legal,*,use_cuda_graph=None,fresh_memory=None):
+        return self._run_stream_graph('v3_readout',self._readout,(memory,z,tickets,state,legal,fresh_memory),use_cuda_graph)
 
     def forward(self,memory,states,committed_steps,state=None,valid=None,*,use_cuda_graph=False):
         features,legal=self.pack(states,committed_steps)

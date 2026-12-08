@@ -274,6 +274,11 @@ class MultimodalSession:
             return readout(hidden)
         return self._event(stamp,'unified',work)
 
+    def step_unified_outer(self,memory,stamp,readout):
+        """Owned fresh-outer event; cached central context, no central append."""
+        if memory.ndim!=3 or memory.shape[0]!=1 or memory.shape[1] not in (33,35) or memory.shape[2]!=self.lm.cfg.center.dim:raise ValueError('cached unified context required')
+        return self._event(stamp,'unified_outer',lambda:readout(memory))
+
     def _mount_leaf(self):
         if self.text_cache is None or self.text_cache.rows[0] is None: return
         def mount(old,depth):
