@@ -16,12 +16,14 @@ _RECON_EXPORTS=('charbonnier_loss','edge_gradient_loss','fft_amplitude_loss','vi
 _JEPA_EXPORTS=('VisionJEPAConfig','VisionJEPAPredictor','VisionJEPAModel','block_patch_mask','update_ema')
 _ROI_EXPORTS=('crop_and_resize_rois','merge_vision_packets')
 _VWP_EXPORTS=('VISION_WP_PRESETS','apply_vision_weight_programming')
-__all__=list(_MODEL_EXPORTS+_OPTIM_EXPORTS+_SESSION_EXPORTS+_CONTROL_EXPORTS+_EDIT_EXPORTS+_LEDGER_EXPORTS+_DECODE_EXPORTS+_REPLAY_EXPORTS+_RECON_EXPORTS+_JEPA_EXPORTS+_ROI_EXPORTS+_VWP_EXPORTS)
+_DEVICE_EXPORTS=('PenValues','GamepadValues','VRValues','Pose6D','ActionPairRegistry','ActionSwitchCoordinator','DeviceArtifact','ActionPair')
+_PEN_EXPORTS=('with_pen_adapter','PenActionAdapter','PenActionState','pen_loss','OuterActionSession')
+__all__=list(_DEVICE_EXPORTS+_PEN_EXPORTS+_MODEL_EXPORTS+_OPTIM_EXPORTS+_SESSION_EXPORTS+_CONTROL_EXPORTS+_EDIT_EXPORTS+_LEDGER_EXPORTS+_DECODE_EXPORTS+_REPLAY_EXPORTS+_RECON_EXPORTS+_JEPA_EXPORTS+_ROI_EXPORTS+_VWP_EXPORTS)
 
 
 def __getattr__(name):
     if name not in __all__: raise AttributeError(name)
-    module=import_module('.model' if name in _MODEL_EXPORTS else '.optim' if name in _OPTIM_EXPORTS else '.multimodal_session' if name in _SESSION_EXPORTS else '.control_tokens' if name in _CONTROL_EXPORTS else '.edit_layer' if name in _EDIT_EXPORTS else '.memory_ledger' if name in _LEDGER_EXPORTS else '.decoding_eval' if name in _DECODE_EXPORTS else '.golden_replay' if name in _REPLAY_EXPORTS else '.vision_recon' if name in _RECON_EXPORTS else '.vision_jepa' if name in _JEPA_EXPORTS else '.vision_wp' if name in _VWP_EXPORTS else '.vision_hit',__name__)
+    module=import_module('.action_devices' if name in _DEVICE_EXPORTS else '.action_pen' if name in _PEN_EXPORTS else '.model' if name in _MODEL_EXPORTS else '.optim' if name in _OPTIM_EXPORTS else '.multimodal_session' if name in _SESSION_EXPORTS else '.control_tokens' if name in _CONTROL_EXPORTS else '.edit_layer' if name in _EDIT_EXPORTS else '.memory_ledger' if name in _LEDGER_EXPORTS else '.decoding_eval' if name in _DECODE_EXPORTS else '.golden_replay' if name in _REPLAY_EXPORTS else '.vision_recon' if name in _RECON_EXPORTS else '.vision_jepa' if name in _JEPA_EXPORTS else '.vision_wp' if name in _VWP_EXPORTS else '.vision_hit',__name__)
     value=getattr(module,name)
     globals()[name]=value
     return value

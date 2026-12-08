@@ -66,7 +66,7 @@ class UnifiedPlatonModel(nn.Module):
     with_audio=False allocates no AudioHNet, audio state, vectors or tensors.
     Each tick consumes all32 Vision slots plus K=1/3 learned mix context slots.
     """
-    def __init__(self,lm,*,with_audio=False,vision_cfg=None,action_cfg=None,max_center_tokens=256,use_cuda_graph=None,central_every_n_ticks=2,action_chunk_horizon=4,text_chunk_bytes=1,audio_flow_steps=8):
+    def __init__(self,lm,*,with_audio=False,vision_cfg=None,action_cfg=None,max_center_tokens=256,use_cuda_graph=None,central_every_n_ticks=2,action_chunk_horizon=4,text_chunk_bytes=1,audio_flow_steps=8,pen_enabled=False):
         super().__init__()
         if type(with_audio) is not bool:raise ValueError('with_audio must be bool')
         if type(central_every_n_ticks) is not int or central_every_n_ticks not in (1,2,4):raise ValueError('central cadence must be1/2/4')
@@ -83,6 +83,11 @@ class UnifiedPlatonModel(nn.Module):
         if dims!=(action_cfg.d_lv1,action_cfg.d_lv2,action_cfg.d_lv3) or dims!=(vision_cfg.d_lv1,vision_cfg.d_lv2,vision_cfg.d_lv3):raise ValueError('all modalities must share the declared dimension ladder')
         if vision_cfg.t_patch!=4 or vision_cfg.grouping_mode!='fixed' or vision_cfg.num_slots!=32:raise ValueError('new fixed-hierarchy temporal4/32-slot Vision required')
         self.vision=VisionHiTEncoder(vision_cfg);self.action=ActionHNetV3(action_cfg)
+        if type(pen_enabled) is not bool:raise ValueError('pen_enabled must be bool')
+        self.pen_enabled=pen_enabled
+        if pen_enabled:
+            from .action_pen import with_pen_adapter
+            self.action=with_pen_adapter(self.action,pen_enabled=True)
         self.fusion=GatedPlatonSlotFusion(dims[-1],with_audio=with_audio)
         self.audio=None
         if with_audio:
