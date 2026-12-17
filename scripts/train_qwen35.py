@@ -68,7 +68,7 @@ class CheckpointWikiStream(ResilientWikiByteStream):
         return result
 
     def state_dict(self):
-        return dict(rows=self.rows.copy(), epochs=self.epochs.copy(), buffer=self._buf.copy(),
+        return dict(rows=self.rows.copy(), epochs=self.epochs.copy(), buffer=self._buf[self._buf_start:].tolist(),
                     index=self._idx, batches=self.batches, seed=self.seed,
                     skip_articles=self.skip_articles, seq_len=self.seq_len, batch_size=self.batch_size,
                     configs=self.configs.copy())
@@ -78,7 +78,8 @@ class CheckpointWikiStream(ResilientWikiByteStream):
             if state[key] != getattr(self, key):
                 raise ValueError(f"Stream recipe mismatch: {key}")
         self.rows, self.epochs = state["rows"].copy(), state["epochs"].copy()
-        self._buf, self._idx, self.batches = state["buffer"].copy(), state["index"], state["batches"]
+        self._buf, self._idx, self.batches = self._token_buffer(state["buffer"]), state["index"], state["batches"]
+        self._buf_start = 0
         self._streams = [self._reopen(i) for i in range(len(self.configs))]
 
 
