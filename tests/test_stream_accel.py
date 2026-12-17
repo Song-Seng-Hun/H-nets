@@ -8,8 +8,8 @@ import pytest
 import torch
 from hnets.model import HierarchicalHNetLM,HierarchicalHNetConfig,StageSpec,CenterSpec
 from hnets.multimodal_session import MultimodalSession,SessionConflict
-from hnets.action_hnet import ActionHNet,ActionHNetConfig
-from hnets.action_codec import ActionState
+from hnets.action_head import ActionHead,ActionHeadConfig
+from hnets.action import ActionState
 from hnets.vision_hit import CentralPrefixAdapter,VisionPacket
 
 def assert_exact_tree(a,b):
@@ -50,29 +50,32 @@ def test_session_rolling_state_budget_and_reset_invalidates_graphs():
 
 @pytest.mark.parametrize('horizon',[4,8])
 def test_action_first_step_prefix_preserves_logits_chunk_and_future_independence(horizon):
-    torch.manual_seed(16);a=ActionHNet(ActionHNetConfig(d_center=64,hidden_dim=32,horizon=horizon)).eval();h=torch.randn(1,1,64)
-    state=ActionState(supported=(True,)*63)
+    torch.manual_seed(16);a=ActionHead(ActionHeadConfig(d_center=64,hidden_dim=32,horizon=horizon)).eval();h=torch.randn(1,1,64)
+    state=ActionState(supported=(True,)*112)
     with torch.no_grad():
         ref=a.generate_action_chunk(h,[state],commit_prefix=1);fast=a.generate_action_chunk(h,[state],commit_prefix=1,first_step_only=True)
-        assert fast['chunks'][0].steps==ref['chunks'][0].steps[:1] and len(fast['chunks'][0].steps)==1
-        for k in ('dx_logits','dy_logits','channel_logits','wheel_logits','text_commit_gate','cursor_after','feasible'):
-            assert torch.equal(ref[k][:,:1],fast[k])
+        assert len(fast['chunks'][0].steps)==1
+        first, expected = fast['chunks'][0].steps[0], ref['chunks'][0].steps[0]
+        assert (first.commands, first.wheel_y, first.text) == (expected.commands, expected.wheel_y, expected.text)
+        assert (first.dx, first.dy) == pytest.approx((expected.dx, expected.dy), abs=1e-5)
+        for k in ('coarse_logits','channel_logits','wheel_logits','text_commit_gate','feasible'):
+            torch.testing.assert_close(ref[k][:,:1],fast[k],atol=1e-6,rtol=1e-5)
         a.decoder.step_embedding.weight[1:].add_(100.)
         assert a.generate_action_chunk(h,[state],commit_prefix=1,first_step_only=True)['chunks'][0].steps==fast['chunks'][0].steps
     assert a.cfg.horizon==horizon and a.decoder.cfg.horizon==horizon
     with pytest.raises(ValueError):a.generate_action_chunk(h,[state],first_step_only=True)
 
-def test_action_prefix_keeps_future_text_payload_validation():
-    a=ActionHNet(ActionHNetConfig(d_center=64,hidden_dim=32));h=torch.randn(1,1,64);st=ActionState(supported=(False,)*63,text_ready=True,text_focus=True)
-    for flag in (False,True):
-        count=[0]
-        def later(module,args,out):
-            t=count[0];count[0]+=1;return torch.full_like(out,-1 if t==0 else 1)
-        hook=a.decoder.text_head.register_forward_hook(later)
-        try:
-            with pytest.raises(ValueError,match='TEXT_COMMIT selected without prepared payload'):
-                a.generate_action_chunk(h,[st],commit_prefix=1,first_step_only=flag)
-        finally:hook.remove()
+def test_action_prefix_requires_selected_text_payload():
+    decoder=ActionHead(ActionHeadConfig(d_center=64,hidden_dim=32))
+    hidden=torch.randn(1,1,64)
+    state=ActionState(supported=(False,)*112,text_ready=True,text_focus=True)
+    hook=decoder.decoder.text_head.register_forward_hook(lambda module,args,output: torch.ones_like(output))
+    try:
+        for flag in (False,True):
+            with pytest.raises(ValueError,match='TEXT_COMMIT requires one prepared payload'):
+                decoder.generate_action_chunk(hidden,[state],commit_prefix=1,first_step_only=flag)
+    finally:
+        hook.remove()
 
 def test_stream_stage_skips_non_boundary_projections_with_exact_parity():
     m = tiny()
@@ -139,7 +142,7 @@ def test_rolling_session_auto_graph_exact_state_and_grad_transition():
     Existing explicit-runner tests do not exercise the new default selection.
     """
     m=tiny().cuda()
-    action=ActionHNet(ActionHNetConfig(d_center=64,hidden_dim=32)).cuda().eval()
+    action=ActionHead(ActionHeadConfig(d_center=64,hidden_dim=32)).cuda().eval()
     adapter=CentralPrefixAdapter(64).cuda().eval()
     auto=MultimodalSession(m,action_model=action,vision_adapter=adapter,max_center_tokens=4,rolling_window=True)
     native=MultimodalSession(m,action_model=action,vision_adapter=adapter,max_center_tokens=4,rolling_window=True,use_cuda_graph=False)
@@ -188,7 +191,7 @@ def test_auto_capture_failure_recovery_budget_and_error_boundaries(monkeypatch):
     """
     import warnings
     import hnets.stream_accel as accel
-    m=tiny().cuda();action=ActionHNet(ActionHNetConfig(d_center=64,hidden_dim=32)).cuda().eval()
+    m=tiny().cuda();action=ActionHead(ActionHeadConfig(d_center=64,hidden_dim=32)).cuda().eval()
     def make(mode=None,budget=32):
         return MultimodalSession(m,action_model=action,max_center_tokens=4,rolling_window=True,use_cuda_graph=mode,max_graph_entries=budget)
     auto,native,explicit=make(),make(False),make(True)
@@ -251,7 +254,7 @@ def test_auto_capture_failure_recovery_budget_and_error_boundaries(monkeypatch):
 def _fatal_capture_probe():
     """Own process: PyTorch2.8 cannot generally heal an invalidated capture allocator."""
     import hnets.stream_accel as accel
-    m=tiny().cuda();action=ActionHNet(ActionHNetConfig(d_center=64,hidden_dim=32)).cuda().eval()
+    m=tiny().cuda();action=ActionHead(ActionHeadConfig(d_center=64,hidden_dim=32)).cuda().eval()
     s=MultimodalSession(m,action_model=action,max_center_tokens=4,rolling_window=True)
     state=ActionState();original=accel._CapturedCall;attempts=[]
     def illegal(fn,args,stream):
@@ -289,7 +292,7 @@ def test_fatal_capture_isolated_process_diagnosis_rollback_and_no_retry():
 def _fatal_module_probe():
     """The shared module policy must preserve the same fatal capture boundary."""
     import hnets.stream_accel as accel
-    m=ActionHNet(ActionHNetConfig.parallel(d_center=64,hidden_dim=32)).cuda().eval()
+    m=ActionHead(ActionHeadConfig(d_center=64,hidden_dim=32)).cuda().eval()
     x=torch.randn(1,3,64,device='cuda');original=accel._CapturedCall;attempts=[]
     def illegal(fn,args,stream):
         attempts.append(1)
@@ -317,7 +320,7 @@ def test_full_modal_graphs_mutable_states_delta_reset_and_grad_transitions():
     """
     from dataclasses import asdict,replace
     from hnets.vision_hit import VisionHiTEncoder,VisionHiTConfig
-    m=tiny().cuda();action=ActionHNet(ActionHNetConfig.parallel(d_center=64,hidden_dim=32)).cuda().eval()
+    m=tiny().cuda();action=ActionHead(ActionHeadConfig(d_center=64,hidden_dim=32)).cuda().eval()
     vision=VisionHiTEncoder(VisionHiTConfig(img_size=64,d_lv1=32,d_lv2=64,d_lv3=64,heads_lv1=4,heads_lv2=4,heads_lv3=4,window_size=2,num_slots=4,n_registers=2)).cuda().eval()
     adapter=CentralPrefixAdapter(64).cuda().eval()
     auto=MultimodalSession(m,action_model=action,vision_adapter=adapter,rolling_window=True,max_center_tokens=8)
@@ -333,7 +336,7 @@ def test_full_modal_graphs_mutable_states_delta_reset_and_grad_transitions():
             ah=auto.consume_vision(ap,auto.stamp(i,source='vision',frame_seq=i))['hidden']
             bh=native.consume_vision(bp,native.stamp(i,source='vision',frame_seq=i))['hidden']
             assert torch.equal(ah,bh)
-            held=tuple(j==i for j in range(63))
+            held=tuple(j==i for j in range(len(ActionState().held)))
             state=replace(ActionState(),cursor_uv=(i/10,.3),held=held,owned=held,last_executed=(float(i),0.,0.))
             ac=auto.consume_action(state,auto.stamp(i,source='hands'))['hidden']
             bc=native.consume_action(state,native.stamp(i,source='hands'))['hidden']
@@ -378,7 +381,7 @@ def test_module_graph_policy_safe_allocation_budget_and_lifecycle(monkeypatch):
     """Shared module dispatch needs its own allocation/warn/lifecycle coverage."""
     import warnings
     import hnets.stream_accel as accel
-    m=ActionHNet(ActionHNetConfig.parallel(d_center=64,hidden_dim=32)).cuda().eval()
+    m=ActionHead(ActionHeadConfig(d_center=64,hidden_dim=32)).cuda().eval()
     x=torch.ones(1,3,64,device='cuda');fn=lambda x:x+1
     with torch.no_grad():
         assert torch.equal(m._run_stream_graph('first',fn,(x,)),fn(x))

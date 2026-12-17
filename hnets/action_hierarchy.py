@@ -1,4 +1,5 @@
-"""Causal 384/768/1024 action H-Net. Model v3; existing v2 wire carrier."""
+"""Causal hierarchical Action head."""
+from hnets.action_registry import ACTION_WIRE_FORMAT
 from dataclasses import dataclass
 import math
 import torch
@@ -7,14 +8,14 @@ from torch.nn import functional as F
 from .model import RMSNorm
 from .stream_accel import StreamingGraphMixin
 from .fixed_hierarchy import CausalLevel,level_state,encode_hierarchy,decode_hierarchy,memory_context
-from .action_head_v2 import V2TrajectoryDecoder
-from .action_v2 import ActionStateV2,ActionStepV2,ActionChunkV2,MotionSpec
-from .action_registry import MODIFIERS_V2
+from .action_head import ActionTrajectoryDecoder
+from .action import ActionState,ActionStep,ActionChunk,MotionSpec
+from .action_registry import PHYSICAL_MODIFIERS
 from .action_codec import KINDS
 
 
 @dataclass(frozen=True)
-class ActionHNetV3Config:
+class HierarchicalActionConfig:
     d_lv1:int=384
     d_lv2:int=768
     d_lv3:int=1024
@@ -31,11 +32,11 @@ class ActionHNetV3Config:
         if self.enc_layers not in ((1,1),(2,2)) or self.dec_layers not in ((1,1),(2,2)) or self.step_ms!=50:raise ValueError('v3 supports declared1+1/2+2 depth and50ms microsteps')
 
 
-class ActionHNetV3(StreamingGraphMixin,nn.Module):
+class HierarchicalActionHead(StreamingGraphMixin,nn.Module):
     model_variant='action-v3'
-    action_format='action-v2'
+    action_format=ACTION_WIRE_FORMAT
     def __init__(self,cfg=None):
-        super().__init__();self.cfg=cfg or ActionHNetV3Config();c=self.cfg
+        super().__init__();self.cfg=cfg or HierarchicalActionConfig();c=self.cfg
         self.input_proj=nn.Linear(687+len(KINDS),c.d_lv1);self.input_norm=RMSNorm(c.d_lv1)
         self.levels=nn.ModuleList(CausalLevel(d,u,e,f,c.head_dim) for d,u,e,f in zip((c.d_lv1,c.d_lv2),(c.d_lv2,c.d_lv3),c.enc_layers,c.dec_layers))
         count=81 if c.anchor_layout=='uniform9' else 169
@@ -52,8 +53,8 @@ class ActionHNetV3(StreamingGraphMixin,nn.Module):
         # Derived buffers stay out of legacy checkpoints; no new RNG draws.
         self.register_buffer('anchor_half',torch.stack((hx.flatten(),hy.flatten()),-1),persistent=False)
         self.register_buffer('axis_range',torch.tensor((rx,ry)),persistent=False)
-        self.register_buffer('modifiers',torch.tensor(MODIFIERS_V2),persistent=False)
-        self.register_buffer('ordinary',torch.tensor([i for i in range(112) if i not in MODIFIERS_V2]),persistent=False)
+        self.register_buffer('modifiers',torch.tensor(PHYSICAL_MODIFIERS),persistent=False)
+        self.register_buffer('ordinary',torch.tensor([i for i in range(112) if i not in PHYSICAL_MODIFIERS]),persistent=False)
 
     def initial_state(self,batch=1,*,device=None,dtype=None):
         p=self.input_proj.weight;device=p.device if device is None else device
@@ -61,7 +62,7 @@ class ActionHNetV3(StreamingGraphMixin,nn.Module):
         return tuple(level_state(m,batch,device,dtype) for m in self.levels)
 
     def pack(self,states,committed_steps):
-        if len(states)!=len(committed_steps) or not states or any(type(s) is not ActionStateV2 for s in states) or any(type(s) is not ActionStepV2 for s in committed_steps):raise ValueError('explicit v2 state and committed past microstep required')
+        if len(states)!=len(committed_steps) or not states or any(type(s) is not ActionState for s in states) or any(type(s) is not ActionStep for s in committed_steps):raise ValueError('explicit v2 state and committed past microstep required')
         rows=[];rx,ry=self.cfg.motion_axis_range
         for s,a in zip(states,committed_steps):
             uv=s.cursor_uv if s.cursor_position_valid else (0.,0.)
@@ -69,7 +70,7 @@ class ActionHNetV3(StreamingGraphMixin,nn.Module):
             commands=[float(v==k) for v in a.commands for k in range(4)]
             rows.append((*s.held,*s.pending_tap,*cursor,s.last_executed[0]/rx,s.last_executed[1]/ry,s.last_executed[2],min(s.dt,10.)/10.,float(s.profile=='game_raw_counts'),*(float(s.kind==kind) for kind in KINDS),*commands,a.dx/rx,a.dy/ry,float(a.wheel_y)))
         p=self.input_proj.weight;features=torch.tensor(rows,device=p.device,dtype=p.dtype).unsqueeze(1)
-        legal=V2TrajectoryDecoder.pack_states(self,states,p.device,p.dtype)
+        legal=ActionTrajectoryDecoder.pack_states(self,states,p.device,p.dtype)
         return features,legal
 
     def _encode(self,features,state,valid):
@@ -96,7 +97,7 @@ class ActionHNetV3(StreamingGraphMixin,nn.Module):
         feasible[:,:,1:] &= supported.unsqueeze(-1)
         choice=raw.masked_fill(~feasible,-1e4).argmax(-1)
         ordinary_tap=(choice[:,self.ordinary]==3).any(-1);mod_tap=choice[:,self.modifiers]==3
-        first=F.one_hot(mod_tap.long().argmax(-1),len(MODIFIERS_V2)).bool()
+        first=F.one_hot(mod_tap.long().argmax(-1),len(PHYSICAL_MODIFIERS)).bool()
         allow=(first&~ordinary_tap[:,None])|(~mod_tap.any(-1,keepdim=True)&~ordinary_tap[:,None])
         feasible[:,self.modifiers,3] &= allow
         active=tickets[0][2]
@@ -119,6 +120,6 @@ class ActionHNetV3(StreamingGraphMixin,nn.Module):
 
     def materialize(self,out,states,*,motion=None,chunk_id='v3'):
         motion=motion or MotionSpec()
-        if tuple(motion.axis_range)!=tuple(self.cfg.motion_axis_range) or any(s.profile!=motion.profile for s in states):raise ValueError('explicit matching v2 MotionSpec required')
+        if tuple(motion.axis_range)!=tuple(self.cfg.motion_axis_range) or any(s.profile!=motion.profile for s in states):raise ValueError('explicit matching Action MotionSpec required')
         rows=torch.cat((out['motion'][:,0],out['wheel'].unsqueeze(-1),out['commands']),-1).detach().cpu().tolist()
-        return [ActionChunkV2(f'{chunk_id}:{i}',(ActionStepV2(step_id=f'{i}:0',offset_ms=0,dx=r[0],dy=r[1],wheel_y=int(r[2]),commands=tuple(map(int,r[3:]))),),1,profile=s.profile,motion=motion,capabilities=s.supported) for i,(r,s) in enumerate(zip(rows,states))]
+        return [ActionChunk(f'{chunk_id}:{i}',(ActionStep(step_id=f'{i}:0',offset_ms=0,dx=r[0],dy=r[1],wheel_y=int(r[2]),commands=tuple(map(int,r[3:]))),),1,profile=s.profile,motion=motion,capabilities=s.supported) for i,(r,s) in enumerate(zip(rows,states))]

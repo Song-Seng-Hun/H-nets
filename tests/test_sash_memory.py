@@ -8,7 +8,7 @@ import torch
 from hnets import SashConfig
 from hnets.model import HierarchicalHNetConfig,HierarchicalHNetLM,StageSpec,CenterSpec,StreamingState,_apply_rope,_rebase_rope,_stream_center
 from hnets.multimodal_session import MultimodalSession,SessionConflict,_clone_hybrid
-from hnets.action_codec import ActionState
+from hnets.action import ActionState
 
 
 def model():

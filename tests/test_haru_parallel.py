@@ -6,8 +6,8 @@ import torch
 from unittest.mock import patch
 from hnets.model import HierarchicalHNetLM,HierarchicalHNetConfig,CenterSpec,StageSpec
 from hnets.vision_hit import CentralPrefixAdapter,VisionPacket
-from hnets.action_hnet import ActionHNet,ActionHNetConfig
-from hnets.action_codec import ActionState,ZERO
+from hnets.action_head import ActionHead,ActionHeadConfig
+from hnets.action import ActionState
 from hnets.multimodal_session import MultimodalSession
 import hnets.multimodal_session as session_module
 import hnets.model as model_module
@@ -18,7 +18,7 @@ torch.set_num_threads(1)
 def setup():
     torch.manual_seed(101)
     lm=HierarchicalHNetLM(HierarchicalHNetConfig(stages=(StageSpec(dim=32,enc_layers=1,dec_layers=1,target_ratio=.5,head_dim=16,gate_rank=16),),center=CenterSpec(dim=64,pattern='GA',head_dim=16,lattice_dim=16,gate_rank=16),n_depth_regs=2,attnres_dyn_rank=8)).eval().requires_grad_(False)
-    action=ActionHNet(ActionHNetConfig.parallel(d_center=64,hidden_dim=32,horizon=4,parallel_layers=1))
+    action=ActionHead(ActionHeadConfig(d_center=64,hidden_dim=32,horizon=4,parallel_layers=1))
     adapter=CentralPrefixAdapter(64,slot_order='row_major',keep_first_slot=False)
     session=MultimodalSession(lm,action_model=action,vision_adapter=adapter,max_center_tokens=64,rolling_window=True,use_cuda_graph=False,session_epoch='test')
     coords=torch.stack(torch.meshgrid(torch.linspace(0,1,4),torch.linspace(0,1,8),indexing='ij'),-1).reshape(1,32,2).flip(-1)
@@ -33,7 +33,7 @@ def test_one_center_event_full_s16_context_and_rolling_state():
         for i in range(4):
             out=session.step_parallel(packet,ActionState(),session.stamp(i*50,frame_seq=i))
             assert center.call_count==i+1 and out['hidden'].shape==(1,33,64)
-            assert out['action']['commands'].shape==(1,4,63)
+            assert out['action']['commands'].shape==(1,4,112)
     hook.remove()
     assert shapes==[(1,33,64)]*4 and session.center_state['count']==64
     assert session.center_state['total_count']==132 and session.revision==4
@@ -43,7 +43,8 @@ def test_one_center_event_full_s16_context_and_rolling_state():
 
 def test_joint_action_backward_reaches_vision_adapter_through_frozen_center():
     lm,action,adapter,session,packet=setup()
-    target=dict(dx=torch.full((1,4),ZERO),dy=torch.full((1,4),ZERO),channels=torch.zeros(1,4,63,dtype=torch.long),wheel=torch.zeros(1,4,dtype=torch.long),text=torch.zeros(1,4,dtype=torch.long))
+    target=dict(dx=torch.full((1,4),0),dy=torch.full((1,4),0),channels=torch.zeros(1,4,112,dtype=torch.long),wheel=torch.zeros(1,4,dtype=torch.long),text=torch.zeros(1,4,dtype=torch.long))
+    target.update(channel_label_mask=torch.ones(1,4,112,dtype=torch.bool),training_capabilities=torch.ones(1,4,112,dtype=torch.bool))
     out=session.step_parallel(packet,ActionState(),session.stamp(0),action_targets=target)
     out['action']['loss'].backward()
     assert adapter.vis_proj.weight.grad is not None and adapter.vis_proj.weight.grad.abs().sum()>0

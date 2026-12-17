@@ -27,7 +27,7 @@ Pure-PyTorch **N-level hierarchical UTF-8 byte-level language model** (tokenizer
   - **Experimental Pretrained Center (`hnets/qwen35_center.py`)**: Pure-PyTorch `Qwen3.5-0.8B-Base` center stack with exact FP32/FP16 parity (`max diff = 0` vs `transformers 5.3.0`), function-preserving GDN-2 (`delta_gamma=0`), and zero-init `HorizontalLatticeStream`.
   - **N-Level Streaming Cache & Bulk Prefill (`StreamingState`, `prefill`, `step`)**: Zero-new-parameter incremental cache threading GDN-2 states/conv/key-shift, Attention KV/RoPE/V-blend pending, Lattice raw states, and N-level Router/Dechunk states, with parallel bulk segment prefill.
   - **UTF-8 Safe Generation (`generate`)**: Built-in RFC 3629 UTF-8 grammar DFA (`utf8_safe=True`), budget-aware character-boundary termination (blocks invalid bytes, `BOS`/`MASK`, and mid-character truncation), plus opt-in `min_p` sampling (`min_p=0.0` default).
-  - **Multimodal & Agent Extensions (v0.1)**: Pure-PyTorch **`VisionHiT`** (`hnets/vision_hit.py`), **`AudioHNet`** (`hnets/audio_hnet.py`), **`ActionHNet`** (`hnets/action_hnet.py`), **`PlatonSlotFusion` + `MultimodalSession`** (`hnets/multimodal_session.py`), 63-channel relative **`action_codec` / `VirtualExecutor` handover** (`hnets/action_codec.py`, `hnets/action_handover.py`), and a procedural 256×256 **`SyntheticUIEnv`** benchmark (`hnets/synthetic_ui.py`).
+  - **Multimodal & Agent Extensions (v0.1)**: Pure-PyTorch **`VisionHiT`** (`hnets/vision_hit.py`), **`AudioHNet`** (`hnets/audio_hnet.py`), **Action head** (`hnets/action_head.py`), **`PlatonSlotFusion` + `MultimodalSession`** (`hnets/multimodal_session.py`), 112-channel continuous **`action_codec` / `VirtualExecutor` handover** (`hnets/action_codec.py`, `hnets/action_handover.py`), and a procedural 256×256 **`SyntheticUIEnv`** benchmark (`hnets/synthetic_ui.py`).
   - **Companion Data & Runtime Pipeline**: Capture, compressed video/Parquet datasets, replay, and OS execution are maintained in the companion repository **[`leGamer`](https://github.com/Song-Seng-Hun/leGamer)** (`H-nets` owns the pure-PyTorch multimodal model architecture).
 
 ---
@@ -120,8 +120,8 @@ H-nets/
 │   ├── qwen35_center.py      # Experimental Qwen3.5-0.8B-Base center + function-preserving GDN-2 & Lattice
 │   ├── vision_hit.py         # VisionHiT hierarchical vision encoder (v0.1)
 │   ├── audio_hnet.py         # AudioHNet hierarchical audio encoder (v0.1)
-│   ├── action_hnet.py        # ActionHNet relative action decoder head (v0.1)
-│   ├── action_codec.py       # 63-channel relative action codec & state contracts
+│   ├── action_head.py        # Continuous Action decoder
+│   ├── action_codec.py       # 112-channel continuous action codec & state contracts
 │   ├── action_handover.py    # VirtualExecutor & safe handover contracts
 │   ├── multimodal_session.py # PlatonSlotFusion & MultimodalSession orchestration
 │   └── synthetic_ui.py       # Procedural 256x256 SyntheticUIEnv & OracleRelativePolicy

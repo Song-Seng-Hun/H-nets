@@ -3,7 +3,7 @@
 `action-v3` keeps its existing112-channel KBM carrier. The desktop logical
 profile `kbm_pen-v1` adds8 typed sidecar fields, rather than categorical keys.
 Central Platon remains1024-wide. Default `pen_enabled=False` instantiates the
-original `ActionHNetV3`; `with_pen_adapter(base)` returns that exact object,
+original `HierarchicalActionHead`; `with_pen_adapter(base)` returns that exact object,
 without additional parameters, RNG draws or model kernels. Existing112-channel
 datasets/checkpoints and the default CUDA Graph path retain their layout.
 
@@ -92,7 +92,7 @@ caller must integrate one state owner before combining those entry points.
 
 ## Action-v3 wide motion
 
-`ActionHNetV3Config.motion_axis_range=(256.,256.)` and
+`HierarchicalActionConfig.motion_axis_range=(256.,256.)` and
 `anchor_layout='uniform9'` preserve the81-anchor default,32px residual and legacy
 state_dict keys/shapes. Per-axis normalization uses the declared range.
 `anchor_layout='multiscale13'` uses169 anchors, with normalized knots

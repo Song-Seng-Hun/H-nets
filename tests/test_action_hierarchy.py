@@ -1,8 +1,8 @@
 """New causal graph-ready path: real state/mask/reference gates, CPU first."""
 from dataclasses import replace
 import torch
-from hnets.action_hnet_v3 import ActionHNetV3,ActionHNetV3Config
-from hnets.action_v2 import ActionStateV2,ActionStepV2
+from hnets.action_hierarchy import HierarchicalActionHead,HierarchicalActionConfig
+from hnets.action import ActionState,ActionStep
 from hnets.gated_platon import GatedPlatonSlotFusion
 from hnets.fixed_hierarchy import level_state,encode_hierarchy,decode_hierarchy
 
@@ -17,9 +17,9 @@ def flat(value):
 def test_action_v3_actual_ladder_depth_mask_and_gradients():
     torch.set_num_threads(1);torch.manual_seed(73)
     for depth in ((1,1),(2,2)):
-        model=ActionHNetV3(ActionHNetV3Config(enc_layers=depth,dec_layers=depth)).eval()
+        model=HierarchicalActionHead(HierarchicalActionConfig(enc_layers=depth,dec_layers=depth)).eval()
         state=model.initial_state();old=[v.clone() for v in flat(state)]
-        memory=torch.randn(1,33,1024);s=ActionStateV2(held=(True,)*112,supported=(True,)*112);step=ActionStepV2('executed',0,5.,.3)
+        memory=torch.randn(1,33,1024);s=ActionState(held=(True,)*112,supported=(True,)*112);step=ActionStep('executed',0,5.,.3)
         out=model(memory,[s],[step],state)
         assert out['encoded'].shape==(1,1,1024) and out['hidden'].shape==(1,1,384)
         assert all(torch.equal(a,b) for a,b in zip(old,flat(state)))
@@ -75,8 +75,8 @@ def test_fixed_text_outer_matches_original_utf8_priors_masks_and_reset():
 
 
 def test_action_observable_profile_dt_kind_and_wheel_units_are_preserved():
-    model=ActionHNetV3(ActionHNetV3Config(d_lv1=64,d_lv2=128,d_lv3=192,head_dim=32))
-    s=ActionStateV2(cursor_position_valid=False,last_executed=(1.,2.,3.),dt=.3);past=ActionStepV2('past',0)
+    model=HierarchicalActionHead(HierarchicalActionConfig(d_lv1=64,d_lv2=128,d_lv3=192,head_dim=32))
+    s=ActionState(cursor_position_valid=False,last_executed=(1.,2.,3.),dt=.3);past=ActionStep('past',0)
     ui,_=model.pack([s],[past]);fps,_=model.pack([replace(s,profile='game_raw_counts')],[past])
     assert not torch.equal(ui,fps) and ui[0,0,233]==3 and ui[0,0,234]==.03
     idle,_=model.pack([replace(s,kind='IDLE')],[past]);assert not torch.equal(ui,idle)

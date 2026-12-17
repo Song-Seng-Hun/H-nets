@@ -102,7 +102,7 @@ class IntegrationTests(unittest.TestCase):
         from hnets.model import HierarchicalHNetConfig,HierarchicalHNetLM,StageSpec,CenterSpec
         from hnets.vision_hit import VisionHiTConfig,VisionHiTEncoder,CentralPrefixAdapter
         from hnets.multimodal_session import MultimodalSession
-        from hnets.action_hnet import ActionHNet,ActionHNetConfig
+        from hnets.action_head import ActionHead,ActionHeadConfig
         torch.manual_seed(23)
         cfg=HierarchicalHNetConfig(stages=(StageSpec(dim=32,enc_layers=1,dec_layers=1,target_ratio=.5,
             head_dim=16,gdn_chunk_size=8,gate_rank=16,skip_dropout=0.),),center=CenterSpec(dim=64,pattern='GA',
@@ -110,7 +110,7 @@ class IntegrationTests(unittest.TestCase):
         lm=HierarchicalHNetLM(cfg).eval()
         vision=VisionHiTEncoder(VisionHiTConfig(patch_size=32,d_lv1=32,d_lv2=48,d_lv3=64,
             heads_lv1=4,heads_lv2=4,heads_lv3=4,window_size=2,num_slots=2,ffn_mult=2.)).eval()
-        action=ActionHNet(ActionHNetConfig(d_center=64,hidden_dim=32,horizon=4)).eval()
+        action=ActionHead(ActionHeadConfig(d_center=64,hidden_dim=32,horizon=4)).eval()
         s=MultimodalSession(lm,vision_adapter=CentralPrefixAdapter(64),action_model=action,max_center_tokens=2048)
         for policy in ('oracle','model'):
             e=SyntheticUIEnv(); e.reset(9,'eval','toggle')
