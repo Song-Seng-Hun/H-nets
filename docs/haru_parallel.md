@@ -3,14 +3,14 @@
 MultimodalSession.step_parallel ingests the row-major Vision prefix and one
 ActionState token in a single owned center event. It returns the complete
 [B=1,Nvision+1,Dcenter] hidden tape; S16 Action reads all positions. A32-slot
-VisionHiT produces33 positions. The action model must use ActionHNetConfig.parallel;
+VisionHiT produces33 positions. The action model must use ActionHeadConfig.parallel;
 commit_prefix=1 selects H1 from the configured H4..8 horizon. Existing consume_*
 and action_readout retain their contracts; legacy action_readout still requires
 an action event. Read the returned full hidden for the new path.
 
 ```python
 adapter = CentralPrefixAdapter(1024, slot_order="row_major", keep_first_slot=False)
-action = ActionHNet(ActionHNetConfig.parallel(d_center=1024, hidden_dim=256, horizon=4))
+action = ActionHead(ActionHeadConfig.parallel(d_center=1024, hidden_dim=256, horizon=4))
 session = MultimodalSession(lm, vision_adapter=adapter, action_model=action,
     rolling_window=True, max_center_tokens=256, enable_platon=False)
 out = session.step_parallel(packet, state, session.stamp(available_ms),

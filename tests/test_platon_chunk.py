@@ -45,7 +45,7 @@ def test_flow4_is_explicit_finite_diagnostic_with_same_weight_namespace():
 
 
 def test_silent_tick_skips_both_text_paths_and_outer_freshvision_reacts(monkeypatch):
-    model=make_model();s=__import__('hnets.action_v2',fromlist=['ActionStateV2']).ActionStateV2();past=__import__('hnets.action_v2',fromlist=['ActionStepV2']).ActionStepV2('past',0)
+    model=make_model();s=__import__('hnets.action',fromlist=['ActionState']).ActionState();past=__import__('hnets.action',fromlist=['ActionStep']).ActionStep('past',0)
     def forbidden(*a,**k):raise AssertionError('silent text path executed')
     monkeypatch.setattr(model.text,'encode_step',forbidden);monkeypatch.setattr(model.text,'readout_step',forbidden)
     with torch.no_grad():
@@ -63,14 +63,14 @@ def test_silent_tick_skips_both_text_paths_and_outer_freshvision_reacts(monkeypa
 
 
 def test_horizon_exhaustion_and_explicit_boundary_wake_and_reset():
-    from hnets.action_v2 import ActionStateV2,ActionStepV2
+    from hnets.action import ActionState,ActionStep
     model=make_model();model.central_every_n_ticks=4;model.action_chunk_horizon=2
     frames=torch.randn(1,3,4,32,32);state=None;rows=[]
     with torch.no_grad():
         for i in range(4):
-            out=model.step(frames,torch.tensor([[65]]),ActionStateV2(),ActionStepV2('past',0),state,text_valid=False,emit_text=False,boundary=i==3)
+            out=model.step(frames,torch.tensor([[65]]),ActionState(),ActionStep('past',0),state,text_valid=False,emit_text=False,boundary=i==3)
             rows.append(out);state=out['state']
-        reset=model.step(frames,torch.tensor([[65]]),ActionStateV2(),ActionStepV2('past',0),text_valid=False,emit_text=False)
+        reset=model.step(frames,torch.tensor([[65]]),ActionState(),ActionStep('past',0),text_valid=False,emit_text=False)
     assert [r['central_wakeup'] for r in rows]==[True,False,True,True]
     assert [r['action_chunk_offset'] for r in rows]==[0,1,0,0]
     assert torch.equal(reset['action']['raw_channel_logits'],rows[0]['action']['raw_channel_logits'])
@@ -78,8 +78,8 @@ def test_horizon_exhaustion_and_explicit_boundary_wake_and_reset():
 
 def test_outer_readout_failure_keeps_center_and_all_caches(monkeypatch):
     import pytest
-    from hnets.action_v2 import ActionStateV2,ActionStepV2
-    model=make_model();frames=torch.randn(1,3,4,32,32);s=ActionStateV2();past=ActionStepV2('past',0)
+    from hnets.action import ActionState,ActionStep
+    model=make_model();frames=torch.randn(1,3,4,32,32);s=ActionState();past=ActionStep('past',0)
     with torch.no_grad():first=model.step(frames,torch.tensor([[65]]),s,past)
     state=first['state'];old=[t.clone() for t in flat(state)];revision=model.session.revision
     def fail(*a,**k):raise RuntimeError('outer injected')
@@ -90,12 +90,12 @@ def test_outer_readout_failure_keeps_center_and_all_caches(monkeypatch):
 
 
 def test_audio_forecast_commits_elapsed_talk_only_preserves_fresh_listen_and_early_replace():
-    from hnets.action_v2 import ActionStateV2,ActionStepV2
+    from hnets.action import ActionState,ActionStep
     model=make_model(True);model.central_every_n_ticks=4
     frames=torch.randn(1,3,4,32,32);mel=torch.randn(1,5,80);ac=torch.randn(1,5,8);noise=torch.randn(1,4,3,160);state=None;rows=[]
     with torch.no_grad():
         for i in range(3):
-            out=model.step(frames,torch.tensor([[65]]),ActionStateV2(),ActionStepV2('past',0),state,text_valid=False,emit_text=False,mel=mel,acoustic=ac,audio_valid=torch.full((1,5),i!=2,dtype=torch.bool),audio_noise=noise,boundary=i==2)
+            out=model.step(frames,torch.tensor([[65]]),ActionState(),ActionStep('past',0),state,text_valid=False,emit_text=False,mel=mel,acoustic=ac,audio_valid=torch.full((1,5),i!=2,dtype=torch.bool),audio_noise=noise,boundary=i==2)
             rows.append(out);state=out['state']
     assert [int(r['audio']['valid'].sum()) for r in rows]==[2,3,2]
     assert [int(r['state']['audio']['listen_front']['count']) for r in rows]==[5,10,10]
@@ -105,7 +105,7 @@ def test_audio_forecast_commits_elapsed_talk_only_preserves_fresh_listen_and_ear
 
 
 def test_legacy_n1_audio_noise_3d_matches_single_tick_chunk_and_reset():
-    from hnets.action_v2 import ActionStateV2,ActionStepV2
+    from hnets.action import ActionState,ActionStep
     model=make_model(True);model.central_every_n_ticks=1
     with torch.no_grad():model.audio.core.decoder.flow_head.v_out.weight.normal_(0,.01)
     frames=torch.randn(1,3,4,32,32);mel=torch.randn(1,5,80);acoustic=torch.randn(1,5,8)
@@ -114,7 +114,7 @@ def test_legacy_n1_audio_noise_3d_matches_single_tick_chunk_and_reset():
         state=None;rows=[]
         with torch.no_grad():
             for i in range(2):
-                row=model.step(frames,torch.tensor([[65+i]]),ActionStateV2(),ActionStepV2('past',0),state,
+                row=model.step(frames,torch.tensor([[65+i]]),ActionState(),ActionStep('past',0),state,
                                mel=mel,acoustic=acoustic,audio_valid=valid,
                                audio_noise=noise[:,None] if chunk_noise else noise)
                 assert row['central_wakeup'] and row['state']['audio_pending'] is None

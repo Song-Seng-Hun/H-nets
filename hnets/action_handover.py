@@ -14,7 +14,9 @@ from threading import RLock
 from uuid import uuid4
 from typing import Tuple,Optional,Callable,Union
 from multiprocessing.queues import Queue
-from .action_codec import ActionState,ActionStep,ActionChunk,ActionConflict,VirtualExecutor,PROFILE
+from .action import ActionChunk, ActionState, ActionStep, MotionSpec, TRUE112, create_executor
+from .action_codec import ActionConflict, PROFILE
+from .action_registry import PHYSICAL_MODIFIERS
 
 
 @dataclass
@@ -74,7 +76,7 @@ class ExecutorSnapshot:
     cursor_kind: str = 'predicted'
     width: float = 256.
     height: float = 256.
-    supported: tuple = (True,)*63
+    supported: tuple = TRUE112
     text_focus: bool = False
     ime_preedit: bool = False
     last_executed: tuple = (0.,0.,0.)
@@ -84,7 +86,7 @@ class ExecutorSnapshot:
         pending={row[0] for row in self.pending}
         return ActionState(cursor_uv=self.cursor_uv,cursor_visible=self.cursor_visible,
             cursor_position_valid=self.cursor_position_valid,cursor_kind=self.cursor_kind,
-            held=self.held,owned=self.owned,pending_tap=tuple(i in pending for i in range(63)),
+            held=self.held,owned=self.owned,pending_tap=tuple(i in pending for i in range(len(self.held))),
             supported=self.supported,width=self.width,height=self.height,profile=self.profile,
             text_focus=self.text_focus,ime_preedit=self.ime_preedit,last_executed=self.last_executed,dt=self.tick_ms/1000)
 
@@ -113,7 +115,8 @@ class ActionProposal:
             raise ValueError('invalid freshness/snapshot bound')
         # Reuse canonical schema validation, without assigning a capture-time start.
         ActionChunk(self.proposal_id,self.steps,self.commit_prefix,source=self.source,target=self.target,
-                    obs_id=self.obs_id,profile=self.profile,lease_until_ms=1)
+                    obs_id=self.obs_id,profile=self.profile,motion=_handover_motion(self.profile),
+                    dt_ms=50,capabilities=TRUE112,lease_until_ms=1)
 
 
 @dataclass(frozen=True)
@@ -131,6 +134,14 @@ class RejectAck:
     snapshot: ExecutorSnapshot
 
 
+def _handover_motion(profile):
+    if profile == 'ui_client_px':
+        return MotionSpec()
+    if profile == 'game_raw_counts':
+        return MotionSpec('GAME_RAW_COUNTS','raw_count',(256.,256.),'raw-counts:identity-v1')
+    raise ValueError('unsupported Action profile')
+
+
 class HandoverExecutor:
     """One CPU owner, injectable common clock, replaceable policy prefix.
 
@@ -146,7 +157,7 @@ class HandoverExecutor:
         self.session_epoch=session_epoch or uuid4().hex
         self.lease_id=lease_id
         self.tick_ms=tick_ms; self.max_lateness_ms=max_lateness_ms
-        self.executor=VirtualExecutor(source=source,target=target,obs_id=obs_id,profile=profile,lease_until_ms=lease_until_ms)
+        self.executor=create_executor(motion=_handover_motion(profile),allowed=TRUE112,source=source,target=target,obs_id=obs_id,lease_until_ms=lease_until_ms)
         self.geometry_version=0; self.focus_version=0; self.obs_id=obs_id
         self.seq=0; self.last_executed_seq=0; self.last_heartbeat_ms=None
         self._scheduled=[]; self._snapshots=OrderedDict(); self._received=OrderedDict()
@@ -210,8 +221,7 @@ class HandoverExecutor:
         if eligible:
             _,chunk,step,p=eligible[-1]
             taps=[i for i,c in enumerate(step.commands) if c==3]
-            from .action_codec import MODIFIERS
-            if len(taps)>1 and any(i in MODIFIERS for i in taps):
+            if len(taps)>1 and any(i in PHYSICAL_MODIFIERS for i in taps):
                 self.dropped_steps.append(dict(step_id=step.step_id,proposal_id=p.proposal_id,reason='ambiguous_chord',at_ms=now))
                 return
             try:
@@ -276,7 +286,8 @@ class HandoverExecutor:
             start=((now+self.tick_ms-1)//self.tick_ms)*self.tick_ms
             if start>=ex.lease_until_ms: return RejectAck(p.proposal_id,'lease ends before start',self._snapshot())
             chunk=ActionChunk(p.proposal_id,p.steps,p.commit_prefix,source=p.source,target=p.target,
-                obs_id=p.obs_id,profile=p.profile,start_ms=start,available_at_ms=p.obs_ms,lease_until_ms=ex.lease_until_ms)
+                obs_id=p.obs_id,profile=p.profile,motion=ex.contract.motion,dt_ms=self.tick_ms,capabilities=ex.allowed,
+                start_ms=start,available_at_ms=p.obs_ms,lease_until_ms=ex.lease_until_ms)
             ex.obs_id=p.obs_id
             self._scheduled=[(start+s.offset_ms,chunk,s,p) for s in p.steps[:p.commit_prefix]]
             self._received[p.proposal_id]=True
@@ -291,6 +302,7 @@ class HandoverExecutor:
     def set_context(self,**updates) -> None:
         if not set(updates)<={'source','target','obs_id','profile','geometry_version','focus_version'}:
             raise ValueError('unknown host context field')
+        motion = _handover_motion(updates['profile']) if 'profile' in updates else None
         with self._lock:
             self.executor.now_ms=self._now()
             def current(k):
@@ -303,6 +315,8 @@ class HandoverExecutor:
                 if k in ('geometry_version','focus_version'): setattr(self,k,v)
                 elif k=='obs_id': self.obs_id=v
                 else: setattr(self.executor,k,v)
+            if motion is not None:
+                self.executor.contract.motion = motion
             self.seq+=1
             self._tick()
 

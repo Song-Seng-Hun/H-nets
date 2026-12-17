@@ -1,7 +1,7 @@
 # Unified Platon draft (explicit additive API)
 
-Import `UnifiedPlatonModel` from `hnets.platon_unified` and `ActionHNetV3` from
-`hnets.action_hnet_v3`. Existing Action v1/v2, PlatonSlotFusion and session APIs
+Import `UnifiedPlatonModel` from `hnets.platon_unified` and `HierarchicalActionHead` from
+`hnets.action_hierarchy`. Existing Action, PlatonSlotFusion and session APIs
 remain available. Model variant action-v3 keeps the existing112-channel v2 wire
 carrier and MotionSpec; it is a new causal H-Net, not a v2 parallel-head checkpoint.
 
@@ -22,7 +22,7 @@ process restart. Persist state_dict, not transient graph/session objects.
 
 `step(images,text_ids,action_state,committed_step,state=None,...)` ingests one
 actual temporal4 source clip `[1,3,4,H,W]`, one byte/token `[1,1]`, and one explicitly
-committed past ActionStepV2 on a50ms action grid. Uint8 RGB is normalized to[0,1];
+committed past ActionStep on a50ms action grid. Uint8 RGB is normalized to[0,1];
 floating RGB is already normalized. Caller authority masks stay in legal decode,
 not neural observations. Only supplied committed history enters action input;
 returned proposals do not commit themselves. Input masks freeze modality state.

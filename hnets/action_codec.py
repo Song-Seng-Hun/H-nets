@@ -1,9 +1,6 @@
-"""R12 v1 codec and virtual-clock compiler. No OS input or wall-clock I/O.
-
-Motion units are client physical pixels only in the synthetic-ui-v1 profile.
-Raw logs are retained independently of their lossy fixed-rate labels.
-"""
+"""Action codec and virtual-clock compiler with no OS input."""
 from __future__ import annotations
+from hnets.action_registry import ACTION_WIRE_FORMAT, PHYSICAL_CHANNELS, PHYSICAL_MODIFIERS
 
 import json
 import math
@@ -11,13 +8,13 @@ from collections import OrderedDict
 from dataclasses import asdict, dataclass, field
 from typing import Any, Optional, Tuple, ClassVar
 
-SCHEMA = 'action-v1'
-PROFILE = 'synthetic-ui-v1'
+SCHEMA = ACTION_WIRE_FORMAT
+PROFILE = 'ui_client_px'
 KEYBOARD = (tuple('ABCDEFGHIJKLMNOPQRSTUVWXYZ') + tuple('0123456789') +
             ('Left','Right','Up','Down','Space','Enter','Tab','Esc','Backspace','Delete',
              'Home','End','PageUp','PageDown','LShift','RShift','LCtrl','RCtrl','LAlt','RAlt',
              'F1','F2','F3','F4'))
-CHANNELS = ('LMB','RMB','MMB') + KEYBOARD
+CHANNELS = PHYSICAL_CHANNELS
 MODIFIERS = tuple(CHANNELS.index(k) for k in ('LShift','RShift','LCtrl','RCtrl','LAlt','RAlt'))
 # Stable physical US scan-code identities; layout-specific text uses TEXT_COMMIT.
 _letters = (0x1e,0x30,0x2e,0x20,0x12,0x21,0x22,0x23,0x17,0x24,0x25,0x26,0x32,
@@ -27,48 +24,17 @@ SCAN_CODES.update(dict(zip(tuple('0123456789'),(0x0b,2,3,4,5,6,7,8,9,10))))
 SCAN_CODES.update(dict(zip(KEYBOARD[36:],(0xe04b,0xe04d,0xe048,0xe050,0x39,0x1c,0xf,1,0xe,0xe053,
     0xe047,0xe04f,0xe049,0xe051,0x2a,0x36,0x1d,0xe01d,0x38,0xe038,0x3b,0x3c,0x3d,0x3e))))
 KINDS = ('STATE','IDLE','PAD','NO_UPDATE','SOURCE_MISSING','ALL_RELEASED')
-FALSES = (False,) * 63
-TRUES = (True,) * 63
-ZERO = 16
+FALSES = (False,) * len(PHYSICAL_CHANNELS)
+TRUES = (True,) * len(PHYSICAL_CHANNELS)
 
 
 class ActionConflict(ValueError):
     """Valid serialization, but the requested transition is not executable."""
 
 
-class MotionCodebook:
-    positive = (1,2,3,4,6,8,12,16,24,32,48,64,96,128,192,256)
-    values = tuple(-x for x in reversed(positive)) + (0,) + positive
-
-    def quantize(self, value: float) -> int:
-        if not math.isfinite(value):
-            raise ValueError('non-finite motion')
-        # Nearest representative, ties toward zero, including saturation.
-        return min(range(len(self.values)),key=lambda i:(abs(value-self.values[i]),abs(self.values[i])))
-
-    def decode(self, index: int) -> int:
-        if type(index) is not int or not 0 <= index < len(self.values):
-            raise ValueError('motion ID outside codebook')
-        return self.values[index]
-
-    def cell_bounds(self, index: int) -> Tuple[float,float]:
-        x=self.decode(index)
-        lo=-256. if index==0 else (x+self.values[index-1])/2
-        hi=256. if index==32 else (x+self.values[index+1])/2
-        return lo,hi
-
-    def error_bound(self, index: int) -> float:
-        """Bound for inputs clamped to [-256,256]; raw saturation error is unbounded."""
-        lo,hi=self.cell_bounds(index)
-        return max(abs(self.values[index]-lo),abs(hi-self.values[index]))
-
-
-MOTION = MotionCodebook()
-
-
 @dataclass(frozen=True)
-class ActionState:
-    _n_channels: ClassVar[int] = 63
+class _ActionStateFields:
+    _n_channels: ClassVar[int] = len(PHYSICAL_CHANNELS)
     cursor_visible: bool = True
     cursor_position_valid: bool = True
     cursor_uv: Tuple[float,float] = (.5,.5)
@@ -109,14 +75,13 @@ class ActionState:
 
 
 @dataclass(frozen=True)
-class ActionStep:
-    _n_channels: ClassVar[int] = 63
-    _continuous: ClassVar[bool] = False
+class _ActionStepFields:
+    _n_channels: ClassVar[int] = len(PHYSICAL_CHANNELS)
     step_id: str
     offset_ms: int
-    dx: int = ZERO
-    dy: int = ZERO
-    commands: Tuple[int,...] = (0,)*63
+    dx: float = 0.
+    dy: float = 0.
+    commands: Tuple[int,...] = (0,) * len(PHYSICAL_CHANNELS)
     wheel_y: int = 0
     text: Optional[str] = None
     kind: str = 'STATE'
@@ -124,17 +89,13 @@ class ActionStep:
     def __post_init__(self):
         if not self.step_id or type(self.offset_ms) is not int or self.offset_ms<0:
             raise ValueError('invalid step identity/time')
-        if self._continuous:
-            if any(type(v) not in (int,float) or not math.isfinite(v) for v in (self.dx,self.dy)):
-                raise ValueError('finite continuous dx/dy required')
-        else:
-            MOTION.decode(self.dx); MOTION.decode(self.dy)
+        if any(type(v) not in (int,float) or not math.isfinite(v) for v in (self.dx,self.dy)):
+            raise ValueError('finite Action dx/dy required')
         if not isinstance(self.commands,tuple) or len(self.commands)!=self._n_channels or any(type(c) is not int or c not in range(4) for c in self.commands):
             raise ValueError(f'{self._n_channels} four-way commands required')
         if type(self.wheel_y) is not int or self.wheel_y not in (-1,0,1) or self.kind not in KINDS:
             raise ValueError('invalid wheel/kind')
-        neutral=0 if self._continuous else ZERO
-        active=self.dx!=neutral or self.dy!=neutral or any(self.commands) or self.wheel_y!=0
+        active=self.dx!=0 or self.dy!=0 or any(self.commands) or self.wheel_y!=0
         if self.kind!='STATE' and (active or self.text is not None):
             raise ValueError('special kind cannot contain actions')
         if self.text is not None:
@@ -145,9 +106,9 @@ class ActionStep:
 
 
 @dataclass(frozen=True)
-class ActionChunk:
+class _ActionChunkFields:
     _schema: ClassVar[str] = SCHEMA
-    _step_type: ClassVar[type] = ActionStep
+    _step_type: ClassVar[type]
     chunk_id: str
     steps: Tuple[ActionStep,...]
     commit_prefix: int
@@ -181,24 +142,8 @@ def encode_chunk(chunk: ActionChunk) -> str:
 
 
 def decode_chunk(payload: str) -> ActionChunk:
-    obj=json.loads(payload)
-    if isinstance(obj,dict) and obj.get('action_format')=='action-v2':
-        from .action_v2 import decode_v2_chunk
-        return decode_v2_chunk(payload)
-    from dataclasses import fields
-    if not isinstance(obj,dict) or set(obj)!={f.name for f in fields(ActionChunk)}:
-        raise ValueError('unknown/missing chunk fields')
-    if not isinstance(obj['steps'],list):
-        raise ValueError('steps must be an array')
-    steps=[]
-    for item in obj['steps']:
-        if not isinstance(item,dict) or set(item)!={f.name for f in fields(ActionStep)}:
-            raise ValueError('unknown/missing step fields')
-        item=dict(item)
-        if not isinstance(item['commands'],list): raise ValueError('commands must be an array')
-        item['commands']=tuple(item['commands'])
-        steps.append(ActionStep(**item))
-    return ActionChunk(**dict(obj,steps=tuple(steps)))
+    from .action import decode_action_chunk
+    return decode_action_chunk(payload)
 
 
 @dataclass(frozen=True)
@@ -218,17 +163,22 @@ class VirtualExecutor:
     """
     def __init__(self, *, state: Optional[ActionState]=None, source='screen',target='ui',obs_id='f0',
                  profile=PROFILE,lease_until_ms=1000,pulse_ms=40,allowed=TRUES,text_focus=False,_contract=None):
-        if not 30<=pulse_ms<=50 or lease_until_ms<=0 or len(allowed)!=(63 if _contract is None else len(_contract.channels)):
+        from .action import ActionState, MotionSpec, _Contract, number
+
+        if _contract is None:
+            motion = MotionSpec() if profile == PROFILE else MotionSpec('GAME_RAW_COUNTS','raw_count',(256.,256.),'raw-counts:identity-v1')
+            _contract = _Contract(motion)
+        if (not 30<=pulse_ms<=50 or lease_until_ms<=0 or len(allowed)!=len(PHYSICAL_CHANNELS)
+                or any(type(value) is not bool for value in allowed)):
             raise ValueError('invalid executor profile')
-        state=state or ActionState()
-        if state.profile!=profile: raise ValueError('state/executor profile mismatch')
-        expected_state=ActionState if _contract is None else _contract.state_type
-        if type(state) is not expected_state:raise ValueError('executor/state action format mismatch')
-        self.channels=CHANNELS if _contract is None else _contract.channels
-        self.modifiers=MODIFIERS if _contract is None else _contract.modifiers
-        self.state_type=ActionState if _contract is None else _contract.state_type
-        self.motion_decode=MOTION.decode if _contract is None else _contract.motion_decode
-        self.action_format='action-v1' if _contract is None else 'action-v2'
+        state=state or ActionState(profile=profile)
+        if type(state) is not ActionState or state.profile!=_contract.motion.profile or state.profile!=profile:
+            raise ValueError('executor/state Action profile mismatch')
+        self.channels=PHYSICAL_CHANNELS
+        self.modifiers=PHYSICAL_MODIFIERS
+        self.state_type=ActionState
+        self.motion_decode=number
+        self.action_format=ACTION_WIRE_FORMAT
         self.contract=_contract
         self.source,self.target,self.obs_id,self.profile=source,target,obs_id,profile
         self.lease_until_ms,self.pulse_ms=lease_until_ms,pulse_ms
@@ -248,9 +198,9 @@ class VirtualExecutor:
         self._closed=False
 
     def _binding(self, chunk):
-        if getattr(chunk,'action_format','action-v1')!=self.action_format:
+        if getattr(chunk,'action_format',None)!=self.action_format:
             raise ActionConflict('executor action format mismatch')
-        if self.contract is not None:self.contract.validate(chunk)
+        self.contract.validate(chunk)
         if (chunk.source,chunk.target,chunk.obs_id,chunk.profile)!=(self.source,self.target,self.obs_id,self.profile):
             raise ActionConflict('stale source/target/observation/profile')
         if self._closed or chunk.lease_until_ms>self.lease_until_ms or self.now_ms>=chunk.lease_until_ms:
@@ -391,13 +341,15 @@ class RawCompilation:
     unsupported: Tuple[Tuple[int,str],...]
 
 
-def compile_raw_events(events, *, step_ms=50, initial_held=FALSES, _contract=None) -> RawCompilation:
-    """Loss-aware label compiler: preserve raw order; report unrepresentable bins."""
-    channels=CHANNELS if _contract is None else _contract.channels
-    modifiers=MODIFIERS if _contract is None else _contract.modifiers
-    step_type=ActionStep if _contract is None else _contract.step_type
-    neutral=ZERO if _contract is None else 0.0
-    quantize=MOTION.quantize if _contract is None else _contract.motion_encode
+def compile_raw_events(events, *, step_ms=50, initial_held=FALSES) -> RawCompilation:
+    """Loss-aware label compiler: preserve raw order; report unrepresentable actions."""
+    from .action import ActionStep, number
+
+    channels=PHYSICAL_CHANNELS
+    modifiers=PHYSICAL_MODIFIERS
+    step_type=ActionStep
+    neutral=0.0
+    read_motion=number
     raw=tuple(events)
     if step_ms<1 or len(initial_held)!=len(channels) or any(e.time_ms<0 for e in raw):
         raise ValueError('invalid raw clock/state')
@@ -425,7 +377,7 @@ def compile_raw_events(events, *, step_ms=50, initial_held=FALSES, _contract=Non
         texts=[e.value for e in group if e.kind=='text']
         if len(moves)>1 or len(wheels)>1 or len(texts)>1:
             reason='multiple motion/wheel/text events require split'
-        if moves: dx,dy=(quantize(x) for x in moves[0].value)
+        if moves: dx,dy=(read_motion(x) for x in moves[0].value)
         if wheels:
             wheel=wheels[0]
             if type(wheel) is not int or wheel not in (-1,0,1): reason='non-detent wheel requires split'

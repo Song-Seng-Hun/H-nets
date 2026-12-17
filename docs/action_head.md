@@ -1,6 +1,6 @@
-# Explicit action-v2 head
+# Action head
 
-`ActionHNetV2(ActionV2Config(...))` selects the v2 S16 readout. `ActionHNet` and its checkpoints/defaults remain v1. There is no tensor-length detection, automatic conversion or partial checkpoint load. V1 weights cannot be loaded as a v2 head; deliberate initialization may copy identically named, identically shaped common tensors and must report copied/excluded keys. The frozen LM still loads its original596 tensors strictly.
+`ActionHead(ActionHeadConfig(...))` provides the parallel Action readout. It predicts continuous motion and 112 physical button commands. Checkpoints from the retired discrete head require retraining. The frozen language model retains its existing weight contract.
 
 The decoder pools the full shared central token tape with the existing state-conditioned readout and expands all H queries through the existing parallel causal blocks once. It has112 independent four-state button distributions,81 joint XY anchor logits, and a2D residual conditioned on the selected anchor embedding. No GRU, second state preview or33-bin motion codec is used. H1..8 and50/100ms grids are supported; the policy uses H4 by default.
 
@@ -10,4 +10,4 @@ Training requires independent boolean `[B,H,112]` `channel_label_mask` and `trai
 
 Goal losses derive from predicted increments; there is no independent contradictory endpoint head. Teacher-anchor, unconstrained residual increments supply the training goal gradient. UI uses the absolute normalized endpoint SmoothL1(beta.05), only with a valid cursor; FPS uses signed cumulative raw-count error divided by256, averaged only over valid physical horizon steps, without cursor UV or UV clipping. PAD contributes no FPS goal weight. Inference exposes `cumulative_counts` and the UI-only `wp_uv` projection; `ui_goal_valid` marks whether the latter is meaningful. FPS callers use counts even when an observed cursor happens to be valid.
 
-Generation returns `ActionChunkV2` with explicit registry identity, capabilities and MotionSpec. FPS requires an explicit `raw-counts:<source>` transform. Program compilation reuses the existing codec executor. This head grants no OS authority; appended49 native channels and native FPS remain unsupported as documented in StepA. Added representation capacity does not establish learned112-key quality.
+Generation returns `ActionChunk` with explicit registry identity, capabilities and MotionSpec. FPS requires an explicit `raw-counts:<source>` transform. Program compilation reuses the existing codec executor. This head grants no OS authority; appended49 native channels and native FPS remain unsupported as documented in StepA. Added representation capacity does not establish learned112-key quality.

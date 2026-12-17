@@ -25,12 +25,12 @@ with torch.no_grad(), torch.autocast('cuda', dtype=torch.float16):
 `VisionHiTEncoder.encode_stream_step(..., use_cuda_graph=None)` captures the
 fixed full-frame tensor path, including dynamic slot carry. Full-frame delta
 skip keeps its early reuse result; changed-window compaction stays native.
-`ActionHNet.generate_action_chunk(..., use_cuda_graph=None)` captures the
+`ActionHead.generate_action_chunk(..., use_cuda_graph=None)` captures the
 parallel decoder and state encoder after tensorizing current ActionState values.
 Changing held/owned/ready/cursor/history values updates graph inputs without a
 new signature. Its CPU codec/chunk construction remains outside capture and
 uses one batched output transfer. Central masks and the serial action decoder
-remain native. Plain `ActionHNet.forward` defaults to native; it accepts the same
+remain native. Plain `ActionHead.forward` defaults to native; it accepts the same
 keyword for explicit inference use. Generation already has its original
 `no_grad` contract.
 
@@ -199,7 +199,7 @@ step = out['chunks'][0].steps[0]
 
 `first_step_only=False` returns the original complete horizon. The opt-in mode
 requires `commit_prefix=1` and returns prefix-sized tensors/chunks; it does not
-fabricate future logits or alter `ActionHNetConfig.horizon`. If any row is
+fabricate future logits or alter `ActionHeadConfig.horizon`. If any row is
 text-ready/focused without IME preedit, the full native rollout is retained so
 later unprepared/multiple TEXT_COMMIT payload errors still occur. Therefore
 callers must not assume that opting in always truncates text-ready results.

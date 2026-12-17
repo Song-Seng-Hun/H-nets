@@ -8,19 +8,20 @@ import unittest
 import multiprocessing as mp
 import time
 from dataclasses import replace,asdict
-from hnets.action_codec import ActionStep,CHANNELS,ZERO,MOTION
+from hnets.action import ActionStep
+from hnets.action_registry import PHYSICAL_CHANNELS as CHANNELS
 from hnets.action_handover import ActionProposal,HandoverExecutor,VirtualClock,SharedVirtualClock,AcceptAck,RejectAck,worker_main,put_latest
 
 
 def cmd(**kw):
-    a=[0]*63
+    a=[0]*112
     for k,v in kw.items(): a[CHANNELS.index(k)]=v
     return tuple(a)
 
 
 def proposal(snapshot,steps=None,**kw):
     fields=dict(proposal_id='p'+str(snapshot.seq),session_epoch=snapshot.session_epoch,
-        steps=tuple(steps or (ActionStep('0',0,dx=MOTION.quantize(1)),)),commit_prefix=1,
+        steps=tuple(steps or (ActionStep('0',0,dx=(1)),)),commit_prefix=1,
         obs_ms=snapshot.now_ms,max_obs_age_ms=200,base_snapshot_seq=snapshot.seq,
         source=snapshot.source,target=snapshot.target,obs_id=snapshot.obs_id,profile=snapshot.profile,
         geometry_version=snapshot.geometry_version,focus_version=snapshot.focus_version,lease_id=snapshot.lease_id)
@@ -47,7 +48,7 @@ class HandoverTests(unittest.TestCase):
     def test_stall_drops_policy_but_finishes_cleanup(self):
         clock=VirtualClock(); ex=HandoverExecutor(clock=clock)
         s=ex.snapshot()
-        steps=(ActionStep('0',0,commands=cmd(LMB=3)),)+tuple(ActionStep(str(i),i*50,dx=MOTION.quantize(1)) for i in range(1,4))
+        steps=(ActionStep('0',0,commands=cmd(LMB=3)),)+tuple(ActionStep(str(i),i*50,dx=(1)) for i in range(1,4))
         self.assertIsInstance(ex.receive(proposal(s,steps,commit_prefix=4)),AcceptAck)
         ex.tick(); clock.value=300; ex.tick()
         self.assertEqual([e.kind for e in ex.executor.history],['down','up'])
@@ -136,13 +137,13 @@ class SessionTests(unittest.TestCase):
         torch.set_num_threads(1); torch.manual_seed(57)
         from hnets.model import HierarchicalHNetConfig,HierarchicalHNetLM,StageSpec,CenterSpec
         from hnets.vision_hit import CentralPrefixAdapter,VisionPacket
-        from hnets.action_hnet import ActionHNet,ActionHNetConfig
+        from hnets.action_head import ActionHead,ActionHeadConfig
         from hnets.audio_hnet import AudioCentralAdapter,AudioPacket
         from hnets.multimodal_session import MultimodalSession
         cfg=HierarchicalHNetConfig(stages=(StageSpec(dim=32,enc_layers=1,dec_layers=1,target_ratio=.5,head_dim=16,gdn_chunk_size=8,gate_rank=16,skip_dropout=0.),),center=CenterSpec(dim=64,pattern='GA',head_dim=16,kv_ratio=2,n_sinks=2,gdn_chunk_size=8,gate_rank=16,lattice_dim=16),n_depth_regs=2,attnres_dyn_rank=8)
         self.lm=HierarchicalHNetLM(cfg).eval()
         self.va=CentralPrefixAdapter(64)
-        self.am=ActionHNet(ActionHNetConfig(d_center=64,hidden_dim=32,horizon=4))
+        self.am=ActionHead(ActionHeadConfig(d_center=64,hidden_dim=32,horizon=4))
         self.aa=AudioCentralAdapter(64,6)
         self.make=lambda **kw: MultimodalSession(self.lm,vision_adapter=self.va,action_model=self.am,audio_adapter=self.aa,central_cum_ratio=1.,**kw)
         self.vp=VisionPacket(torch.randn(1,2,64,requires_grad=True),torch.ones(1,2,dtype=torch.bool),torch.rand(1,2,2),torch.ones(1,2,16)/16)
@@ -153,7 +154,7 @@ class SessionTests(unittest.TestCase):
 
     def test_text_vision_action_text_and_training_path(self):
         import torch
-        from hnets.action_codec import ActionState
+        from hnets.action import ActionState
         s=self.make()
         s.consume_text(torch.tensor([[65,66]]),self.stamp(s,0))
         s.consume_vision(self.vp,self.stamp(s,1,frame_seq=1,target_version='v1'))
@@ -175,7 +176,7 @@ class SessionTests(unittest.TestCase):
         self.assertLess((got-expected).abs().max().item(),1e-5)
 
     def test_audio_interleave_revision_budget_reset(self):
-        from hnets.action_codec import ActionState
+        from hnets.action import ActionState
         from hnets.multimodal_session import SessionConflict
         s=self.make(max_center_tokens=6)
         stale=self.stamp(s,0)

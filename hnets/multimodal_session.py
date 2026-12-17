@@ -17,8 +17,8 @@ from torch import nn
 
 from .model import HierarchicalHNetLM,HNetStage,RMSNorm,StreamingState,_stream_center,_rebase_rope
 from .vision_hit import CentralPrefixAdapter,VisionPacket
-from .action_hnet import ActionHNet,ActionHNetConfig
-from .action_codec import ActionState
+from .action import ActionState
+from .action_head import ActionHead, ActionHeadConfig
 from .stream_accel import CenterGraphRunner,GraphCaptureError,GraphAllocationError
 if TYPE_CHECKING:
     from .audio_hnet import AudioCentralAdapter,AudioPacket
@@ -150,7 +150,7 @@ class MultimodalSession:
     Public consume methods serialize and rollback local state on any failure.
     """
     def __init__(self,lm: HierarchicalHNetLM,*,vision_adapter: Optional[CentralPrefixAdapter]=None,
-                 action_model: Optional[ActionHNet]=None,audio_adapter: Optional['AudioCentralAdapter']=None,
+                 action_model: Optional[ActionHead]=None,audio_adapter: Optional['AudioCentralAdapter']=None,
                  platon_fusion: Optional[PlatonSlotFusion]=None,enable_platon: bool=True,
                  central_cum_ratio: float=1.,max_center_tokens: int=2048,session_epoch: Optional[str]=None,
                  use_cuda_graph: Optional[bool]=None,max_graph_entries: int=32,rolling_window: bool=False,
@@ -169,7 +169,7 @@ class MultimodalSession:
         while isinstance(center,HNetStage): self.depth+=1; center=center.inner
         self.center=center
         self.vision_adapter=vision_adapter or CentralPrefixAdapter(lm.cfg.center.dim)
-        self.action_model=action_model or ActionHNet(ActionHNetConfig(d_center=lm.cfg.center.dim))
+        self.action_model=action_model or ActionHead(ActionHeadConfig(d_center=lm.cfg.center.dim))
         self.audio_adapter=audio_adapter
         self.platon_fusion=(platon_fusion or PlatonSlotFusion(lm.cfg.center.dim)) if enable_platon else None
         self.central_cum_ratio=float(central_cum_ratio)
@@ -526,7 +526,7 @@ class MultimodalSession:
                       talk_prompt_ids: Optional[torch.Tensor]=None,talk_target_ids: Optional[torch.Tensor]=None,
                       max_talk_bytes: int=8) -> dict:
         """One owned center event; S16 reads the complete vision+state hidden tape."""
-        if not self.action_model.cfg.parallel_decoder:raise ValueError('parallel tick requires S16 action decoder')
+        if not self.action_model.cfg.parallel_decoder:raise ValueError('parallel tick requires the Action decoder')
         if packet.tokens.ndim!=3 or packet.tokens.size(0)!=1:raise ValueError('vision batch must be1')
         if action_targets is not None and not decode_action:raise ValueError('action targets require action readout')
         if action_state_bias is not None and (action_state_bias.shape!=(1,1,self.lm.cfg.center.dim) or not action_state_bias.dtype.is_floating_point or action_state_bias.device!=packet.tokens.device):raise ValueError('action-state bias must be floating[1,1,Dcenter] on packet device')

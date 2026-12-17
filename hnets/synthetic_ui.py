@@ -13,7 +13,9 @@ from typing import Sequence, Tuple
 
 import torch
 
-from .action_codec import ActionState, ActionStep, Event, MOTION, PROFILE
+from .action import ActionState, ActionStep
+from .action_codec import Event, PROFILE
+from .action_registry import PHYSICAL_CHANNELS
 from .action_handover import ActionProposal, AcceptAck, HandoverExecutor, VirtualClock
 
 
@@ -251,17 +253,17 @@ class OracleRelativePolicy:
             self._overshot=True
             dx=dest[0]+(30 if dest[0]<200 else -30)-x
             dy=dest[1]-y
-            steps=(ActionStep('overshoot',0,MOTION.quantize(dx),MOTION.quantize(dy)),)
+            steps=(ActionStep('overshoot',0,max(-256., min(256., dx)), max(-256., min(256., dy))),)
         elif math.dist((x,y),dest) > .6:
             steps=[]
             for i in range(self.horizon):
-                dx,dy=MOTION.quantize(dest[0]-x),MOTION.quantize(dest[1]-y)
+                dx,dy=dest[0]-x,dest[1]-y
                 steps.append(ActionStep(str(i),i*snapshot.tick_ms,dx,dy))
-                x=min(255.,max(0.,x+MOTION.decode(dx))); y=min(255.,max(0.,y+MOTION.decode(dy)))
+                x=min(255.,max(0.,x+dx)); y=min(255.,max(0.,y+dy))
                 if math.dist((x,y),dest) <= .6: break
             steps=tuple(steps)
         else:
-            commands=[0]*63
+            commands=[0]*len(PHYSICAL_CHANNELS)
             commands[0]=(2 if held else 1) if w.kind == 'slider' else 3
             steps=(ActionStep('release' if held else 'press',0,commands=tuple(commands)),)
         return _proposal(snapshot,steps,proposal_id,observation)

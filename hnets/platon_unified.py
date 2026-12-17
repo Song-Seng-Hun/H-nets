@@ -8,7 +8,7 @@ import torch
 from torch import nn
 from .model import HNetStage,softcap
 from .fixed_hierarchy import level_state,encode_level,decode_level,memory_context
-from .action_hnet_v3 import ActionHNetV3,ActionHNetV3Config
+from .action_hierarchy import HierarchicalActionHead,HierarchicalActionConfig
 from .gated_platon import GatedPlatonSlotFusion
 from .vision_hit import VisionHiTConfig,PartialWindowVisionHiTConfig,VisionHiTEncoder,vision_config_from_dict
 from .vision_geometry import LetterboxTransform
@@ -75,14 +75,14 @@ class UnifiedPlatonModel(nn.Module):
         self.central_every_n_ticks=central_every_n_ticks;self.action_chunk_horizon=action_chunk_horizon;self.text_chunk_bytes=text_chunk_bytes
         self.lm=lm;self.with_audio=with_audio;self.use_cuda_graph=use_cuda_graph
         self.text=TextARStream(lm)
-        action_cfg=action_cfg or ActionHNetV3Config()
+        action_cfg=action_cfg or HierarchicalActionConfig()
         self.aspect_preprocess=vision_cfg is None or isinstance(vision_cfg,dict)
         if isinstance(vision_cfg,dict):vision_cfg=vision_config_from_dict(vision_cfg)
         vision_cfg=vision_cfg or PartialWindowVisionHiTConfig(img_size=(448,768),t_patch=4,grouping_mode='fixed')
         dims=(lm.cfg.stages[0].dim,lm.cfg.stages[1].dim,lm.cfg.center.dim)
         if dims!=(action_cfg.d_lv1,action_cfg.d_lv2,action_cfg.d_lv3) or dims!=(vision_cfg.d_lv1,vision_cfg.d_lv2,vision_cfg.d_lv3):raise ValueError('all modalities must share the declared dimension ladder')
         if vision_cfg.t_patch!=4 or vision_cfg.grouping_mode!='fixed' or vision_cfg.num_slots!=32:raise ValueError('new fixed-hierarchy temporal4/32-slot Vision required')
-        self.vision=VisionHiTEncoder(vision_cfg);self.action=ActionHNetV3(action_cfg)
+        self.vision=VisionHiTEncoder(vision_cfg);self.action=HierarchicalActionHead(action_cfg)
         if type(pen_enabled) is not bool:raise ValueError('pen_enabled must be bool')
         self.pen_enabled=pen_enabled
         if pen_enabled:

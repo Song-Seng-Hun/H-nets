@@ -5,7 +5,7 @@ No native input, model load, authority from text, or dependency on Torch/Qt.
 """
 from dataclasses import dataclass,asdict,fields
 import hashlib,json,math,threading,time
-from .action_registry import CHANNELS_V2
+from .action_registry import PHYSICAL_CHANNELS
 
 PEN_FIELDS=('pen_pressure','pen_tilt_x','pen_tilt_y','pen_rotation','pen_in_contact','pen_in_range','pen_barrel','pen_eraser')
 NO_PEN=(False,)*8
@@ -94,7 +94,7 @@ class DeviceSpec:
         return hashlib.sha256(json.dumps(body,sort_keys=True,separators=(',',':')).encode()).hexdigest()
 
 SPECS={
- 'desktop':DeviceSpec('desktop','kbm_pen-v1',tuple(CHANNELS_V2)+PEN_FIELDS,(True,)*112+NO_PEN,True),
+ 'desktop':DeviceSpec('desktop','kbm_pen-v1',tuple(PHYSICAL_CHANNELS)+PEN_FIELDS,(True,)*112+NO_PEN,True),
  'gamepad':DeviceSpec('gamepad','xinput_analog-v1',('lx','ly','rx','ry','lt','rt')+GAMEPAD_BUTTONS,(False,)*20,False),
  'vr_6dof':DeviceSpec('vr_6dof','openvr_6dof-v1',tuple(f'{p}_{v}' for p in ('hmd','left_hand','right_hand') for v in ('x','y','z','qx','qy','qz','qw'))+('lt','rt','lg','rg','lsx','lsy','rsx','rsy')+tuple(f'button{i}' for i in range(14)),(False,)*43,False),
 }

@@ -1,4 +1,4 @@
-"""Opt-in pen8 wrapper around the unchanged112ch ActionHNetV3.
+"""Opt-in pen8 wrapper around the unchanged112ch HierarchicalActionHead.
 
 Mouse factory returns the existing model object; no added parameters, kernels,
 wire fields or RNG draws. Pen mode is a separately trained adapter, not native
