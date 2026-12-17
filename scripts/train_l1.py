@@ -24,6 +24,7 @@ os.environ.setdefault("HF_DATASETS_CACHE", r"E:\AI-Assets\hf_cache\datasets")
 os.environ.setdefault("HF_HUB_CACHE", r"E:\AI-Assets\hf_cache\hub")
 
 import argparse
+from array import array
 import json
 import math
 import random
@@ -32,6 +33,7 @@ import time
 from pathlib import Path
 from typing import Dict, Iterator, List, Tuple
 
+import numpy as np
 import torch
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -106,7 +108,8 @@ class ResilientWikiByteStream:
         self.skip_articles = skip_articles
         self.configs = ["20231101.ko", "20231101.en", "20231101.ja"]
         self._streams = [self._open_stream(c, seed + i) for i, c in enumerate(self.configs)]
-        self._buf: List[int] = []
+        self._buf = self._token_buffer()
+        self._buf_start = 0
         self._idx = 0
 
     def _open_stream(self, config: str, seed: int):
@@ -142,17 +145,28 @@ class ResilientWikiByteStream:
                     pass
         raise RuntimeError("Wikipedia streaming failed after 8 consecutive retries.")
 
+    def _token_buffer(self, tokens=()):
+        typecode = 'H' if 0 <= self.bos_id <= 65535 and all(0 <= t <= 65535 for t in tokens) else 'q'
+        return array(typecode, tokens)
+
     def next_batch(self) -> Tuple[torch.Tensor, torch.Tensor]:
-        need = self.seq_len + 1
-        xs, ys = [], []
-        for _ in range(self.batch_size):
-            while len(self._buf) < need:
-                self._buf.extend(encode_utf8(self._next_text() + "\n", bos_id=self.bos_id))
-            chunk = self._buf[:need]
-            self._buf = self._buf[self.seq_len:]
-            xs.append(chunk[:-1])
-            ys.append(chunk[1:])
-        return torch.tensor(xs, dtype=torch.long), torch.tensor(ys, dtype=torch.long)
+        length = self.batch_size * self.seq_len
+        dtype = np.uint16 if self._buf.typecode == 'H' else np.int64
+        if len(self._buf) - self._buf_start < length + 1:
+            self._buf = self._buf[self._buf_start:]
+            self._buf_start = 0
+            while len(self._buf) < length + 1:
+                article = self._next_text().encode("utf-8")
+                self._buf.append(self.bos_id)
+                self._buf.frombytes(np.frombuffer(article, dtype=np.uint8).astype(dtype).tobytes())
+                self._buf.append(10)
+        tokens = np.frombuffer(self._buf, dtype=dtype, count=length + 1,
+                               offset=self._buf_start * self._buf.itemsize)
+        self._buf_start += length
+        shape = (self.batch_size, self.seq_len)
+        x = tokens[:-1].astype(np.int64).reshape(shape)
+        y = tokens[1:].astype(np.int64).reshape(shape)
+        return torch.from_numpy(x), torch.from_numpy(y)
 
 
 EVAL_TEXTS = {
