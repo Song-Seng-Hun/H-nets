@@ -81,6 +81,7 @@ class KnowledgeEditLayer:
         self._records = {}
         self._revision = 0
         self._sizes = {}
+        self._trigger_index = None
 
     @property
     def needs_hidden(self) -> bool:
@@ -107,6 +108,7 @@ class KnowledgeEditLayer:
         self._revision += 1
         self._records[record.edit_id] = (record, self._revision)
         self._sizes[record.edit_id] = size
+        self._trigger_index = None
         if key is not None and self.model_dim is None: self.model_dim = key.numel()
         return record
 
@@ -119,10 +121,12 @@ class KnowledgeEditLayer:
     def remove_edit(self, edit_id: str) -> bool:
         if edit_id not in self._records: return False
         del self._records[edit_id]; del self._sizes[edit_id]
+        self._trigger_index = None
         return True
 
     def clear(self) -> None:
         self._records.clear(); self._sizes.clear()
+        self._trigger_index = None
 
     def get_edit(self, edit_id: str) -> EditRecord:
         return self._records[edit_id][0]
@@ -159,20 +163,42 @@ class KnowledgeEditLayer:
                 raise ValueError('hidden must be floating [B,D] or [B,1,D] with model_dim')
         result = logits
         # Transfer only the bounded suffix that any record can inspect.
-        limit = max((len(r.trigger_bytes) + len(r.target_bytes) - 1 for r, _ in self._records.values()), default=0)
-        max_target = max((len(r.target_bytes) for r, _ in self._records.values()), default=0)
+        if self._trigger_index is None:
+            records = tuple(self._records.values())
+            by_width = {}
+            limit = max_target = 0
+            for index, (record, _) in enumerate(records):
+                trigger = record.trigger_bytes
+                entries = by_width.setdefault(len(trigger), {})
+                entries[trigger] = entries.get(trigger, 0) | (1 << index)
+                limit = max(limit, len(trigger) + len(record.target_bytes) - 1)
+                max_target = max(max_target, len(record.target_bytes))
+            self._trigger_index = records, by_width, limit, max_target
+        records, by_width, limit, max_target = self._trigger_index
         ctx_len = context_ids.size(1)
         tails = context_ids[:, -limit:].tolist() if limit else [[] for _ in range(logits.size(0))]
         for row, tail in enumerate(tails):
             active_gates = None if gate_state is None else gate_state[row]
             if active_gates:
                 active_gates.intersection_update({g for g in active_gates if ctx_len - g[1] < max_target})
+            start = len(tail)
+            while start and 0 <= tail[start - 1] < 256:
+                start -= 1
+            suffix = bytes(tail[start:])
+            end = len(suffix)
+            candidates = 0
+            for width, entries in by_width.items():
+                for stop in range(end, max(width - 1, end - max_target), -1):
+                    candidates |= entries.get(suffix[stop - width:stop], 0)
             winner = None
-            for record, revision in self._records.values():
-                trigger = list(record.trigger_bytes); target = list(record.target_bytes)
-                for j in range(min(len(target)-1, len(tail)-len(trigger)), -1, -1):
-                    pattern = trigger + target[:j]
-                    if tail[-len(pattern):] != pattern: continue
+            while candidates:
+                bit = candidates & -candidates
+                candidates ^= bit
+                record, revision = records[bit.bit_length() - 1]
+                trigger, target = record.trigger_bytes, record.target_bytes
+                for j in range(min(len(target) - 1, end - len(trigger)), -1, -1):
+                    if not suffix.endswith(trigger, 0, end - j) or (j and not suffix.endswith(target[:j])):
+                        continue
                     if record._key_vector is not None:
                         if j > 0:
                             if active_gates is not None and (record.edit_id, ctx_len - j) not in active_gates:
@@ -183,7 +209,7 @@ class KnowledgeEditLayer:
                             if not bool(torch.isfinite(h).all()) or not bool(torch.isfinite(norm)) or norm <= 0: break
                             cosine = torch.dot(h / norm, record._key_vector).clamp(-1, 1).item()
                             if cosine < record.min_cosine: break
-                    rank = (record.priority, len(pattern), revision)
+                    rank = (record.priority, len(trigger) + j, revision)
                     if winner is None or rank > winner[0]: winner = (rank, record, j)
                     break
             if winner is not None:
